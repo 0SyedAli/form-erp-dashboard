@@ -31,6 +31,7 @@ import {
   useHoldSaleMutation as useHoldSaleBackendMutation,
   useDeleteHeldSaleMutation as useDeleteHeldSaleBackendMutation,
   useCompleteCheckoutMutation as useCompleteBackendCheckoutMutation,
+  useCreateCustomerMutation as useCreateCustomerBackendMutation,
   useGetInvoiceByIdQuery as useGetBackendInvoiceByIdQuery,
   POSCheckoutInput,
 } from '@/store/services/posApi';
@@ -72,6 +73,7 @@ import { isPillowCategory } from '@/lib/pos/pillowCategory';
 import CategorySidebar from '@/components/pos/CategorySidebar';
 import ProductGrid from '@/components/pos/ProductGrid';
 import ProductConfigModal from '@/components/pos/ProductConfigModal';
+import POSProductSearchModal from '@/components/pos/POSProductSearchModal';
 import POSCart from '@/components/pos/POSCart';
 import POSFooter from '@/components/pos/POSFooter';
 import InvoiceReceiptModal from '@/components/pos/InvoiceReceiptModal';
@@ -114,6 +116,21 @@ function POSContent() {
 
   // Main ERP Navigation Drawer Sidebar state in POS
   const [isNavSidebarOpen, setIsNavSidebarOpen] = useState<boolean>(false);
+
+  // Quick Product Search & Add Modal (Image 1 & 2 Sanitary Style)
+  const [isSearchModalOpen, setIsSearchModalOpen] = useState<boolean>(false);
+
+  // Global keyboard shortcut '/' to open Quick Search Modal
+  useEffect(() => {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) {
+        e.preventDefault();
+        setIsSearchModalOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKey);
+    return () => window.removeEventListener('keydown', handleGlobalKey);
+  }, []);
 
   // Offline Resilience & Synchronization
   const [offlineSnapshot, setOfflineSnapshot] = useState<POSMasterSnapshot | null>(null);
@@ -251,6 +268,7 @@ function POSContent() {
   const [deleteHeldSaleBackendMutation] = useDeleteHeldSaleBackendMutation();
   const [completeCheckoutBackendMutation, { isLoading: isBackendCheckingOut }] =
     useCompleteBackendCheckoutMutation();
+  const [createCustomerBackendMutation] = useCreateCustomerBackendMutation();
 
   const { data: backendEditingInvoice } = useGetBackendInvoiceByIdQuery(
     editInvoiceId || '',
@@ -280,9 +298,15 @@ function POSContent() {
       (result: SyncResult) => {
         dispatch(inventoryApi.util.invalidateTags(['StockBalance', 'InventorySummary', 'StockMovement']));
         dispatch(catalogueApi.util.invalidateTags(['Variant', 'Product']));
-        dispatch(posApi.util.invalidateTags(['POSCatalogue']));
+        dispatch(posApi.util.invalidateTags(['POSCatalogue', 'Customer', 'CustomerLedger']));
       },
       [dispatch]
+    ),
+    useCallback(
+      async (customerData: any) => {
+        return await createCustomerBackendMutation(customerData).unwrap();
+      },
+      [createCustomerBackendMutation]
     )
   );
 
@@ -365,6 +389,16 @@ function POSContent() {
       status: t.status || 'ACTIVE',
     })) as MattressThickness[];
   }, [bootstrapData?.thicknesses, demoThicknesses, offlineSnapshot]);
+
+  // Bootstrap / Offline Customers
+  const masterCustomers: Customer[] = useMemo(() => {
+    const list = bootstrapData?.customers ?? offlineSnapshot?.customers;
+    return (list || []).map((c: any) => ({
+      ...c,
+      id: String(c.id || c._id || ''),
+      _id: String(c.id || c._id || ''),
+    })) as Customer[];
+  }, [bootstrapData?.customers, offlineSnapshot?.customers]);
 
   // Fast O(1) Master Metadata Maps to completely eliminate repetitive .find() across thousands of variants
   const { categoryMap, brandMap, sizeMap, thicknessMap } = useMemo(() => {
@@ -701,12 +735,13 @@ function POSContent() {
         products,
         variants,
         inventoryBalances,
+        customers: masterCustomers,
         activeBranch,
         branches,
         lastUpdated: new Date().toISOString(),
       });
     }
-  }, [brands, categories, sizes, thicknesses, products, variants, inventoryBalances, activeBranch, branches, isOnline]);
+  }, [brands, categories, sizes, thicknesses, products, variants, inventoryBalances, masterCustomers, activeBranch, branches, isOnline]);
 
   // Selected Brand and Category States
   const [chosenBrandId, setChosenBrandId] = useState<string | null>(null);
@@ -1715,6 +1750,7 @@ function POSContent() {
         onOpenNavSidebar={() => setIsNavSidebarOpen(true)}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
+        onOpenSearchModal={() => setIsSearchModalOpen(true)}
         activeBranch={activeBranch}
         branches={branches}
         selectedStockBranchId={effectiveStockBranchId}
@@ -1930,6 +1966,25 @@ function POSContent() {
         searchQuery={searchQuery}
       />
 
+      {/* Quick Product Search Modal (Image 1 & 2 Sanitary Style) */}
+      <POSProductSearchModal
+        isOpen={isSearchModalOpen}
+        onClose={() => setIsSearchModalOpen(false)}
+        products={products}
+        variantsByProductId={variantsByProductId}
+        categories={categories}
+        brands={brands}
+        sizes={sizes}
+        thicknesses={thicknesses}
+        variantStockMap={variantStockMap}
+        onAddToCart={handleAddToCart}
+        onSelectProduct={(product) => {
+          setIsSearchModalOpen(false);
+          setConfigModalProduct(product);
+        }}
+        saleType={saleType}
+      />
+
       {/* 6. Flow 07 Reprice Confirmation Modal */}
       <RepriceConfirmModal
         isOpen={isRepriceModalOpen}
@@ -1950,6 +2005,7 @@ function POSContent() {
         selectedCustomerId={selectedCustomer?.id}
         onSelectCustomer={handleSelectCustomer}
         branchId={activeBranch?.id}
+        initialCustomers={masterCustomers}
         recommendedType={
           saleType === 'WHOLESALE'
             ? 'WHOLESALE'

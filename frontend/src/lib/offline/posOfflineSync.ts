@@ -6,6 +6,9 @@ import {
   removePendingSale,
   updatePendingSale,
   OfflineSaleRecord,
+  getPendingCustomers,
+  removePendingCustomer,
+  updatePendingCustomer,
 } from './posOfflineDb';
 import { POSCheckoutInput } from '@/store/services/posApi';
 
@@ -16,7 +19,8 @@ export interface SyncResult {
 
 export function usePOSOfflineSync(
   completeCheckoutBackend: (payload: POSCheckoutInput) => Promise<any>,
-  onSyncCompleted?: (result: SyncResult) => void
+  onSyncCompleted?: (result: SyncResult) => void,
+  createCustomerBackend?: (customerData: any) => Promise<any>
 ) {
   const [isOnline, setIsOnline] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
@@ -49,6 +53,37 @@ export function usePOSOfflineSync(
     let failed = 0;
 
     try {
+      // 1. Sync pending offline customers first so sales reference valid MongoDB IDs
+      const pendingCustomers = await getPendingCustomers();
+      const customerIdMap = new Map<string, string>(); // tempId -> realId
+
+      if (pendingCustomers.length > 0 && createCustomerBackend) {
+        for (const pendingCust of pendingCustomers) {
+          try {
+            await updatePendingCustomer({ ...pendingCust, status: 'SYNCING' });
+            const created = await createCustomerBackend(pendingCust.customerData);
+            const realId = created?._id || created?.id;
+            if (realId) {
+              customerIdMap.set(pendingCust.tempId, String(realId));
+            }
+            await removePendingCustomer(pendingCust.tempId);
+          } catch (custErr: any) {
+            const msg = custErr?.data?.message || custErr?.message || '';
+            // If already exists on server, remove gracefully
+            if (msg.includes('already exists') || custErr?.status === 409) {
+              await removePendingCustomer(pendingCust.tempId);
+            } else {
+              await updatePendingCustomer({
+                ...pendingCust,
+                status: 'FAILED',
+                errorMessage: msg,
+              });
+            }
+          }
+        }
+      }
+
+      // 2. Sync pending sales
       const sales = await getPendingSales();
       if (sales.length === 0) {
         setIsSyncing(false);
@@ -60,8 +95,15 @@ export function usePOSOfflineSync(
         try {
           await updatePendingSale({ ...sale, status: 'SYNCING' });
 
+          // If sale used a temporary customer ID that was just created online, update it
+          let resolvedCustomerId = sale.checkoutPayload.customerId;
+          if (resolvedCustomerId && customerIdMap.has(resolvedCustomerId)) {
+            resolvedCustomerId = customerIdMap.get(resolvedCustomerId);
+          }
+
           await completeCheckoutBackend({
             ...sale.checkoutPayload,
+            customerId: resolvedCustomerId,
             idempotencyKey: sale.idempotencyKey,
           });
 

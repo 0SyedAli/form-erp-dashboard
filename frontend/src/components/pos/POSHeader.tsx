@@ -18,6 +18,7 @@ interface POSHeaderProps {
   onOpenNavSidebar?: () => void;
   searchQuery: string;
   onSearchChange: (query: string) => void;
+  onOpenSearchModal?: () => void;
   activeBranch?: Branch | null;
   heldCount: number;
   onNewSaleClick: () => void;
@@ -43,6 +44,7 @@ export default function POSHeader({
   onOpenNavSidebar,
   searchQuery,
   onSearchChange,
+  onOpenSearchModal,
   activeBranch,
   heldCount,
   onNewSaleClick,
@@ -94,18 +96,28 @@ export default function POSHeader({
         </div>
       </div>
 
-      {/* Center: Search Input matching reference screenshot */}
+      {/* Center: Search Input (Opens Quick Search Modal) */}
       <div className="flex-1 max-w-xl mx-2">
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <div
+          onClick={onOpenSearchModal}
+          className="relative cursor-pointer group"
+        >
+          <Search className="w-4 h-4 text-slate-400 group-hover:text-blue-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-colors" />
           <input
             id="pos-search-input"
             type="text"
+            readOnly={!!onOpenSearchModal}
+            onClick={onOpenSearchModal}
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search foams, categories or brands..."
-            className="w-full pl-10 pr-4 py-2 bg-white text-xs sm:text-sm text-slate-800 placeholder-slate-400 border border-slate-200 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all font-sans"
+            placeholder="Search products by name, size, brand, category... (Click or press /)"
+            className="w-full pl-10 pr-12 py-2 bg-slate-50/70 hover:bg-white text-xs sm:text-sm text-slate-800 placeholder-slate-400 border border-slate-200 hover:border-blue-400 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all font-sans cursor-pointer shadow-2xs"
           />
+          <div className="hidden sm:flex items-center gap-1 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
+            <kbd className="px-1.5 py-0.5 bg-white border border-slate-200 text-slate-400 rounded text-[10px] font-bold shadow-2xs">
+              /
+            </kbd>
+          </div>
         </div>
       </div>
 

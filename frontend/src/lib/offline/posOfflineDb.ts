@@ -37,10 +37,20 @@ export interface OfflineSaleRecord {
   errorMessage?: string;
 }
 
+export interface OfflineCustomerRecord {
+  id: string;
+  tempId: string;
+  customerData: Partial<Customer>;
+  status: 'PENDING' | 'SYNCING' | 'SYNCED' | 'FAILED';
+  createdAt: string;
+  errorMessage?: string;
+}
+
 const DB_NAME = 'foam_shop_pos_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MASTER = 'master_data';
 const STORE_SALES = 'pending_sales';
+const STORE_CUSTOMERS = 'pending_customers';
 
 function isIndexedDBAvailable(): boolean {
   return typeof window !== 'undefined' && 'indexedDB' in window;
@@ -62,6 +72,9 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_SALES)) {
         db.createObjectStore(STORE_SALES, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CUSTOMERS)) {
+        db.createObjectStore(STORE_CUSTOMERS, { keyPath: 'tempId' });
       }
     };
 
@@ -217,4 +230,106 @@ export async function updatePendingSale(record: OfflineSaleRecord): Promise<void
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Offline Customers Queue Operations
+// ---------------------------------------------------------------------------
+
+export async function queueOfflineCustomer(record: OfflineCustomerRecord): Promise<void> {
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CUSTOMERS, 'readwrite');
+      const store = tx.objectStore(STORE_CUSTOMERS);
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (err) {
+    try {
+      const raw = localStorage.getItem('pos_offline_customers') || '[]';
+      const list: OfflineCustomerRecord[] = JSON.parse(raw);
+      const idx = list.findIndex((c) => c.tempId === record.tempId);
+      if (idx >= 0) {
+        list[idx] = record;
+      } else {
+        list.push(record);
+      }
+      localStorage.setItem('pos_offline_customers', JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function getPendingCustomers(): Promise<OfflineCustomerRecord[]> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_CUSTOMERS, 'readonly');
+      const store = tx.objectStore(STORE_CUSTOMERS);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as OfflineCustomerRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    try {
+      const raw = localStorage.getItem('pos_offline_customers') || '[]';
+      return JSON.parse(raw) as OfflineCustomerRecord[];
+    } catch {
+      return [];
+    }
+  }
+}
+
+export async function removePendingCustomer(tempId: string): Promise<void> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_CUSTOMERS, 'readwrite');
+      const store = tx.objectStore(STORE_CUSTOMERS);
+      const req = store.delete(tempId);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    try {
+      const raw = localStorage.getItem('pos_offline_customers') || '[]';
+      const list: OfflineCustomerRecord[] = JSON.parse(raw);
+      const filtered = list.filter((c) => c.tempId !== tempId);
+      localStorage.setItem('pos_offline_customers', JSON.stringify(filtered));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function updatePendingCustomer(record: OfflineCustomerRecord): Promise<void> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_CUSTOMERS, 'readwrite');
+      const store = tx.objectStore(STORE_CUSTOMERS);
+      const req = store.put(record);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    try {
+      const raw = localStorage.getItem('pos_offline_customers') || '[]';
+      const list: OfflineCustomerRecord[] = JSON.parse(raw);
+      const idx = list.findIndex((c) => c.tempId === record.tempId);
+      if (idx >= 0) {
+        list[idx] = record;
+      } else {
+        list.push(record);
+      }
+      localStorage.setItem('pos_offline_customers', JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+  }
+}
+
 

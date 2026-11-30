@@ -45,6 +45,7 @@ export interface POSBootstrapResponse {
   products: any[];
   variants: any[];
   inventoryBalances: any[];
+  customers?: any[];
   serverTime: string;
 }
 

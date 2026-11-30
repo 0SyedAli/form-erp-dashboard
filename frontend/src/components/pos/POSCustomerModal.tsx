@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Customer, CustomerType } from '@/types';
 import {
   Search,
@@ -10,12 +10,18 @@ import {
   User,
   Truck,
   AlertCircle,
+  WifiOff,
 } from 'lucide-react';
 import { useGetCustomersQuery, useCreateCustomerMutation } from '@/store/services/apiSlice';
 import {
   useGetCustomersQuery as useGetBackendCustomersQuery,
   useCreateCustomerMutation as useCreateBackendCustomerMutation,
 } from '@/store/services/posApi';
+import {
+  queueOfflineCustomer,
+  getPendingCustomers,
+  getMasterSnapshot,
+} from '@/lib/offline/posOfflineDb';
 
 interface POSCustomerModalProps {
   isOpen: boolean;
@@ -24,6 +30,7 @@ interface POSCustomerModalProps {
   onSelectCustomer: (customer: Customer | null) => void;
   recommendedType?: CustomerType;
   branchId?: string;
+  initialCustomers?: Customer[];
 }
 
 export default function POSCustomerModal({
@@ -33,8 +40,23 @@ export default function POSCustomerModal({
   onSelectCustomer,
   recommendedType,
   branchId,
+  initialCustomers = [],
 }: POSCustomerModalProps) {
   const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE === 'backend';
+
+  const [offlineCustomers, setOfflineCustomers] = useState<Customer[]>([]);
+  const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+
+  // Load offline customers from IndexedDB snapshot on open
+  useEffect(() => {
+    if (isOpen) {
+      getMasterSnapshot().then((snapshot) => {
+        if (snapshot?.customers && snapshot.customers.length > 0) {
+          setOfflineCustomers(snapshot.customers);
+        }
+      }).catch(() => { });
+    }
+  }, [isOpen]);
 
   const { data: demoCustomers = [], isLoading: isDemoLoading } = useGetCustomersQuery(undefined, {
     skip: !isOpen || isBackendMode,
@@ -43,13 +65,37 @@ export default function POSCustomerModal({
 
   const { data: backendCustomers = [], isLoading: isBackendLoading } = useGetBackendCustomersQuery(
     branchId ? { branchId } : undefined,
-    { skip: !isOpen || !isBackendMode }
+    { skip: !isOpen || !isBackendMode || !isOnline }
   );
   const [createCustomerBackendMutation, { isLoading: isBackendCreating }] =
     useCreateBackendCustomerMutation();
 
-  const customers = isBackendMode ? (backendCustomers as unknown as Customer[]) : demoCustomers;
-  const isLoading = isBackendMode ? isBackendLoading : isDemoLoading;
+  // Unified resilient customer list: live backend -> initialCustomers from bootstrap -> offline IndexedDB snapshot
+  const customers = useMemo(() => {
+    let baseList: Customer[] = [];
+    if (isBackendMode) {
+      if (Array.isArray(backendCustomers) && backendCustomers.length > 0) {
+        baseList = backendCustomers as unknown as Customer[];
+      } else if (initialCustomers.length > 0) {
+        baseList = initialCustomers;
+      } else if (offlineCustomers.length > 0) {
+        baseList = offlineCustomers;
+      }
+    } else {
+      baseList = demoCustomers.length > 0 ? demoCustomers : initialCustomers;
+    }
+
+    // Standardize IDs and fields
+    return baseList.map((c: any) => ({
+      ...c,
+      id: String(c.id || c._id || ''),
+      _id: String(c.id || c._id || ''),
+      currentOutstanding: Number(c.currentOutstanding ?? c.outstandingBalance ?? 0),
+      creditLimit: Number(c.creditLimit || 0),
+    }));
+  }, [isBackendMode, backendCustomers, initialCustomers, offlineCustomers, demoCustomers]);
+
+  const isLoading = isBackendMode ? (isOnline && isBackendLoading && customers.length === 0) : isDemoLoading;
   const isCreating = isBackendMode ? isBackendCreating : isDemoCreating;
 
   const [activeTab, setActiveTab] = useState<'SELECT' | 'CREATE'>('SELECT');
@@ -92,21 +138,95 @@ export default function POSCustomerModal({
 
     try {
       if (isBackendMode) {
-        const created = await createCustomerBackendMutation({
-          name: newName.trim(),
-          phone: newPhone.trim(),
-          customerType: newType as any,
-          branchId: branchId || undefined,
-          creditEnabled: true,
-          creditLimit: newCreditLimit,
-          creditTerms: `${newDueDays} Days Net Credit`,
-          defaultDueDays: newDueDays,
-          status: 'ACTIVE',
-        }).unwrap();
+        if (!navigator.onLine) {
+          // OFFLINE CREATION MODE: Queue customer locally and select immediately
+          const tempId = `TEMP_CUST_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+          const offlineCustomer: Customer = {
+            id: tempId,
+            _id: tempId,
+            code: `TEMP-${Date.now().toString().slice(-4)}`,
+            customerCode: `TEMP-${Date.now().toString().slice(-4)}`,
+            name: newName.trim(),
+            phone: newPhone.trim(),
+            customerType: newType as any,
+            branchId: branchId || undefined,
+            creditEnabled: true,
+            creditLimit: newCreditLimit,
+            creditTerms: `${newDueDays} Days Net Credit`,
+            defaultDueDays: newDueDays,
+            outstandingBalance: 0,
+            currentOutstanding: 0,
+            availableCredit: newCreditLimit,
+            status: 'ACTIVE',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          } as unknown as Customer;
 
-        onSelectCustomer(created as unknown as Customer);
-        onClose();
-        return;
+          await queueOfflineCustomer({
+            id: tempId,
+            tempId,
+            customerData: offlineCustomer,
+            status: 'PENDING',
+            createdAt: new Date().toISOString(),
+          });
+
+          onSelectCustomer(offlineCustomer);
+          onClose();
+          return;
+        }
+
+        try {
+          const created = await createCustomerBackendMutation({
+            name: newName.trim(),
+            phone: newPhone.trim(),
+            customerType: newType as any,
+            branchId: branchId || undefined,
+            creditEnabled: true,
+            creditLimit: newCreditLimit,
+            creditTerms: `${newDueDays} Days Net Credit`,
+            defaultDueDays: newDueDays,
+            status: 'ACTIVE',
+          }).unwrap();
+
+          onSelectCustomer(created as unknown as Customer);
+          onClose();
+          return;
+        } catch (networkErr: any) {
+          // If network failed unexpectedly during request, gracefully fallback to offline queue
+          const tempId = `TEMP_CUST_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+          const offlineCustomer: Customer = {
+            id: tempId,
+            _id: tempId,
+            code: `TEMP-${Date.now().toString().slice(-4)}`,
+            customerCode: `TEMP-${Date.now().toString().slice(-4)}`,
+            name: newName.trim(),
+            phone: newPhone.trim(),
+            customerType: newType as any,
+            branchId: branchId || undefined,
+            creditEnabled: true,
+            creditLimit: newCreditLimit,
+            creditTerms: `${newDueDays} Days Net Credit`,
+            defaultDueDays: newDueDays,
+            outstandingBalance: 0,
+            currentOutstanding: 0,
+            availableCredit: newCreditLimit,
+            status: 'ACTIVE',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          } as unknown as Customer;
+
+          await queueOfflineCustomer({
+            id: tempId,
+            tempId,
+            customerData: offlineCustomer,
+            status: 'PENDING',
+            createdAt: new Date().toISOString(),
+          });
+
+          onSelectCustomer(offlineCustomer);
+          onClose();
+          return;
+        }
       }
 
       const created = await createCustomerDemoMutation({
@@ -155,8 +275,8 @@ export default function POSCustomerModal({
             type="button"
             onClick={() => setActiveTab('SELECT')}
             className={`py-2.5 px-4 text-xs font-bold font-sans border-b-2 transition-all cursor-pointer ${activeTab === 'SELECT'
-                ? 'border-blue-600 text-blue-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
           >
             Select Existing Customer ({customers.length})
@@ -168,8 +288,8 @@ export default function POSCustomerModal({
               if (recommendedType) setNewType(recommendedType);
             }}
             className={`py-2.5 px-4 text-xs font-bold font-sans border-b-2 transition-all flex items-center gap-1.5 cursor-pointer ${activeTab === 'CREATE'
-                ? 'border-blue-600 text-blue-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
+              ? 'border-blue-600 text-blue-600'
+              : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
           >
             <UserPlus className="w-3.5 h-3.5" />
@@ -199,8 +319,8 @@ export default function POSCustomerModal({
                     type="button"
                     onClick={() => setTypeFilter(t)}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${typeFilter === t
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-100'
                       }`}
                   >
                     {t === 'ALL'
@@ -263,21 +383,21 @@ export default function POSCustomerModal({
                         onClose();
                       }}
                       className={`py-1.5 p-3 rounded-xl border transition-all cursor-pointer flex items-center justify-between gap-3 ${isSelected
-                          ? 'border-blue-600 bg-blue-50/40 ring-1 ring-blue-500/20'
-                          : isCreditExceeded
-                            ? 'border-rose-300 bg-rose-50/60 hover:bg-rose-100/70'
-                            : 'border-transparent hover:border-slate-200 hover:bg-slate-50'
+                        ? 'border-blue-600 bg-blue-50/40 ring-1 ring-blue-500/20'
+                        : isCreditExceeded
+                          ? 'border-rose-300 bg-rose-50/60 hover:bg-rose-100/70'
+                          : 'border-transparent hover:border-slate-200 hover:bg-slate-50'
                         }`}
                     >
                       <div className="flex items-start gap-3">
                         <div
                           className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${isCreditExceeded
-                              ? 'bg-rose-100 text-rose-700'
-                              : c.customerType === 'DISTRIBUTOR'
-                                ? 'bg-purple-100 text-purple-700'
-                                : c.customerType === 'WHOLESALE'
-                                  ? 'bg-amber-100 text-amber-700'
-                                  : 'bg-blue-100 text-blue-700'
+                            ? 'bg-rose-100 text-rose-700'
+                            : c.customerType === 'DISTRIBUTOR'
+                              ? 'bg-purple-100 text-purple-700'
+                              : c.customerType === 'WHOLESALE'
+                                ? 'bg-amber-100 text-amber-700'
+                                : 'bg-blue-100 text-blue-700'
                             }`}
                         >
                           {c.customerType === 'DISTRIBUTOR' ? (
@@ -299,10 +419,10 @@ export default function POSCustomerModal({
                             </span>
                             <span
                               className={`text-[10px] font-semibold px-2 py-0.2 rounded-full ${c.customerType === 'DISTRIBUTOR'
-                                  ? 'bg-purple-100 text-purple-700'
-                                  : c.customerType === 'WHOLESALE'
-                                    ? 'bg-amber-100 text-amber-700'
-                                    : 'bg-blue-100 text-blue-700'
+                                ? 'bg-purple-100 text-purple-700'
+                                : c.customerType === 'WHOLESALE'
+                                  ? 'bg-amber-100 text-amber-700'
+                                  : 'bg-blue-100 text-blue-700'
                                 }`}
                             >
                               {c.customerType}

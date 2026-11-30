@@ -447,8 +447,8 @@ export default function ProductConfigModal({
   if (!isOpen || !product) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs select-none animate-in fade-in duration-150">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-lg overflow-hidden animate-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-xs select-none animate-in fade-in duration-150">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-xl overflow-hidden animate-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
           <h3 className="font-bold text-base text-slate-900 font-sans tracking-tight">
@@ -692,17 +692,18 @@ export default function ProductConfigModal({
 
         {/* Modal Bottom Action Row */}
         <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
-          {/* Quantity Controls */}
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold text-slate-700">Quantity</span>
-            <div className="flex items-center border border-slate-300 rounded-xl bg-white overflow-hidden shadow-2xs">
+          {/* Left: Quantity Stepper */}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-xs font-bold text-slate-700 hidden sm:inline">Qty:</span>
+            <div className="flex items-center border border-slate-300 rounded-xl bg-white overflow-hidden shadow-2xs hover:border-slate-400 transition-colors">
               <button
                 type="button"
                 onClick={() => setQuantity((q) => Math.max(1, (Number(q) || 1) - 1))}
                 disabled={Number(quantity) <= 1 || currentAvailableStock === 0}
-                className="w-8 h-8 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-30 cursor-pointer transition-colors"
+                aria-label="Decrease quantity"
               >
-                <Minus className="w-3.5 h-3.5" />
+                <Minus className="w-4 h-4 stroke-[2.5]" />
               </button>
               <input
                 type="number"
@@ -725,24 +726,25 @@ export default function ProductConfigModal({
                     setQuantity(1);
                   }
                 }}
-                className="w-10 text-center font-bold text-xs text-slate-800 border-none focus:outline-hidden disabled:bg-slate-50"
+                className="w-11 sm:w-12 text-center font-bold text-sm sm:text-base text-slate-900 border-none focus:outline-hidden disabled:bg-slate-50 py-1"
               />
               <button
                 type="button"
                 onClick={() => setQuantity((q) => Math.min(currentAvailableStock, (Number(q) || 0) + 1))}
                 disabled={(Number(quantity) || 0) >= currentAvailableStock || currentAvailableStock === 0}
-                className="w-8 h-8 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-30 cursor-pointer transition-colors"
+                aria-label="Increase quantity"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4 stroke-[2.5]" />
               </button>
             </div>
           </div>
 
-          {/* Price & Add To Cart Button */}
-          <div className="flex items-center gap-3">
+          {/* Right: Price & Add To Cart Button */}
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
             <div className="flex flex-col items-end">
-              <div className="flex items-center gap-1 bg-white border border-slate-300 rounded-xl px-2 py-1 shadow-2xs">
-                <span className="text-[11px] font-bold text-slate-500 font-sans">Price: Rs.</span>
+              <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-xl px-2.5 sm:px-3 py-1.5 shadow-2xs hover:border-slate-400 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15 transition-all">
+                <span className="text-xs font-bold text-slate-500 font-sans whitespace-nowrap">Rs.</span>
                 <input
                   type="number"
                   min={0}
@@ -756,12 +758,12 @@ export default function ProductConfigModal({
                       setCustomPrice(unitPrice);
                     }
                   }}
-                  className="w-20 text-xs font-black text-slate-900 border-none focus:outline-hidden font-sans"
+                  className="w-20 sm:w-24 text-sm sm:text-base font-bold text-slate-900 border-none focus:outline-hidden font-sans"
                   title="Click to edit unit price"
                 />
               </div>
               {Number(quantity) > 1 && (
-                <span className="text-[10px] font-bold text-[#0f9d58] mt-0.5 font-sans">
+                <span className="text-[11px] font-bold text-[#0f9d58] mt-0.5 font-sans">
                   Total: Rs. {totalPrice.toLocaleString()}
                 </span>
               )}
@@ -771,7 +773,7 @@ export default function ProductConfigModal({
               type="button"
               onClick={handleAdd}
               disabled={currentAvailableStock <= 0}
-              className={`font-bold text-xs px-4 py-2.5 rounded-xl transition-all flex items-center gap-1.5 select-none ${currentAvailableStock > 0
+              className={`font-bold text-xs sm:text-sm px-4 sm:px-5 py-2.5 rounded-xl transition-all flex items-center gap-1.5 select-none shrink-0 ${currentAvailableStock > 0
                 ? 'bg-[#0f9d58] hover:bg-[#0b8043] text-white shadow-xs hover:shadow-md cursor-pointer active:scale-95'
                 : 'bg-slate-300 text-slate-500 cursor-not-allowed opacity-70'
                 }`}

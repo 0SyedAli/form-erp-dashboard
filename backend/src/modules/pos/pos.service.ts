@@ -101,6 +101,7 @@ export class PosService {
       sizes,
       thicknesses,
       stockBalances,
+      customers,
     ] = await Promise.all([
       Branch.find({ $or: [{ isActive: true }, { status: 'ACTIVE' }, { isActive: { $exists: false } }] })
         .select('name code shopNumber type city address phone permissions isActive status')
@@ -111,6 +112,9 @@ export class PosService {
       Size.find({ status: 'ACTIVE' }).select('displayLabel length width unit status').lean(),
       Thickness.find({ status: 'ACTIVE' }).select('displayLabel value unit status').lean(),
       StockBalance.find({ onHand: { $gt: 0 } }).select('branchId stockLocationId variantId sku onHand reserved').lean(),
+      Customer.find({ status: 'ACTIVE' })
+        .select('name phone customerType businessName address city creditEnabled creditLimit outstandingBalance status branchId')
+        .lean(),
     ]);
 
     const inStockVariantIds = new Set(stockBalances.map((b: any) => b.variantId?.toString()).filter(Boolean));
@@ -193,6 +197,22 @@ export class PosService {
       }),
       variants,
       inventoryBalances: formattedBalances,
+      customers: customers.map((c: any) => ({
+        id: c._id.toString(),
+        _id: c._id.toString(),
+        name: c.name,
+        phone: c.phone,
+        customerType: c.customerType || 'WALK_IN',
+        businessName: c.businessName || '',
+        address: c.address || '',
+        city: c.city || 'Karachi',
+        creditEnabled: c.creditEnabled !== false,
+        creditLimit: toRupees(c.creditLimit || 0),
+        outstandingBalance: toRupees(c.outstandingBalance || 0),
+        currentOutstanding: toRupees(c.outstandingBalance || 0),
+        status: c.status || 'ACTIVE',
+        branchId: c.branchId ? c.branchId.toString() : undefined,
+      })),
       serverTime: new Date().toISOString(),
     };
 
