@@ -31,6 +31,7 @@ export const checkoutSchema = z.object({
     amountReceived: z.number().min(0).optional().default(0),
     cashReceived: z.number().min(0).optional().default(0),
     dueDate: z.string().or(z.date()).optional(),
+    invoiceDate: z.string().or(z.date()).optional(),
     creditOverride: z.boolean().optional().default(false),
     creditApprovedBy: z.string().optional(),
     overrideReason: z.string().optional(),
@@ -55,6 +56,7 @@ export const heldSaleSchema = z.object({
       .default(PAYMENT_ARRANGEMENTS.FULL),
     items: z.array(
       z.object({
+        variantId: z.string().optional(),
         sku: z.string().min(1),
         productId: z.string().optional(),
         productName: z.string(),

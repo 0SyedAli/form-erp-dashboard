@@ -21,6 +21,7 @@ import {
   queueOfflineCustomer,
   getPendingCustomers,
   getMasterSnapshot,
+  saveMasterSnapshot,
 } from '@/lib/offline/posOfflineDb';
 
 interface POSCustomerModalProps {
@@ -47,14 +48,28 @@ export default function POSCustomerModal({
   const [offlineCustomers, setOfflineCustomers] = useState<Customer[]>([]);
   const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
-  // Load offline customers from IndexedDB snapshot on open
+  // Load offline customers and pending offline created customers on open
   useEffect(() => {
     if (isOpen) {
-      getMasterSnapshot().then((snapshot) => {
-        if (snapshot?.customers && snapshot.customers.length > 0) {
-          setOfflineCustomers(snapshot.customers);
-        }
-      }).catch(() => { });
+      Promise.all([getMasterSnapshot(), getPendingCustomers()])
+        .then(([snapshot, pendingList]) => {
+          const snapshotCustomers = snapshot?.customers || [];
+          const pendingCustomers = (pendingList || []).map((p) => p.customerData as Customer);
+
+          // Merge without duplicates (pending first)
+          const map = new Map<string, Customer>();
+          pendingCustomers.forEach((c: any) => {
+            const id = String(c?.id || c?._id || '');
+            if (id) map.set(id, c);
+          });
+          snapshotCustomers.forEach((c: any) => {
+            const id = String(c?.id || c?._id || '');
+            if (id && !map.has(id)) map.set(id, c);
+          });
+
+          setOfflineCustomers(Array.from(map.values()));
+        })
+        .catch(() => { });
     }
   }, [isOpen]);
 
@@ -65,13 +80,16 @@ export default function POSCustomerModal({
 
   const { data: backendCustomers = [], isLoading: isBackendLoading } = useGetBackendCustomersQuery(
     branchId ? { branchId } : undefined,
-    { skip: !isOpen || !isBackendMode || !isOnline }
+    { skip: !isBackendMode || !isOnline }
   );
   const [createCustomerBackendMutation, { isLoading: isBackendCreating }] =
     useCreateBackendCustomerMutation();
 
   // Unified resilient customer list: live backend -> initialCustomers from bootstrap -> offline IndexedDB snapshot
   const customers = useMemo(() => {
+    // 1. Start with any locally queued offline customers so they ALWAYS show at the top
+    const pendingOnly = offlineCustomers.filter((c) => String(c.id).startsWith('TEMP_CUST_'));
+
     let baseList: Customer[] = [];
     if (isBackendMode) {
       if (Array.isArray(backendCustomers) && backendCustomers.length > 0) {
@@ -85,8 +103,19 @@ export default function POSCustomerModal({
       baseList = demoCustomers.length > 0 ? demoCustomers : initialCustomers;
     }
 
+    // Combine pending + baseList uniquely
+    const map = new Map<string, any>();
+    pendingOnly.forEach((c: any) => {
+      const id = String(c?.id || c?._id || '');
+      if (id) map.set(id, c);
+    });
+    baseList.forEach((c: any) => {
+      const id = String(c?.id || c?._id || '');
+      if (id && !map.has(id)) map.set(id, c);
+    });
+
     // Standardize IDs and fields
-    return baseList.map((c: any) => ({
+    return Array.from(map.values()).map((c: any) => ({
       ...c,
       id: String(c.id || c._id || ''),
       _id: String(c.id || c._id || ''),
@@ -170,6 +199,18 @@ export default function POSCustomerModal({
             createdAt: new Date().toISOString(),
           });
 
+          // Also update master snapshot with this offline customer
+          try {
+            const currentSnap = await getMasterSnapshot();
+            if (currentSnap) {
+              const updatedList = [offlineCustomer, ...(currentSnap.customers || [])];
+              await saveMasterSnapshot({ ...currentSnap, customers: updatedList });
+            }
+          } catch { }
+
+          // Immediately reflect in offlineCustomers local state
+          setOfflineCustomers((prev) => [offlineCustomer, ...prev]);
+
           onSelectCustomer(offlineCustomer);
           onClose();
           return;
@@ -222,6 +263,16 @@ export default function POSCustomerModal({
             status: 'PENDING',
             createdAt: new Date().toISOString(),
           });
+
+          try {
+            const currentSnap = await getMasterSnapshot();
+            if (currentSnap) {
+              const updatedList = [offlineCustomer, ...(currentSnap.customers || [])];
+              await saveMasterSnapshot({ ...currentSnap, customers: updatedList });
+            }
+          } catch { }
+
+          setOfflineCustomers((prev) => [offlineCustomer, ...prev]);
 
           onSelectCustomer(offlineCustomer);
           onClose();
@@ -343,9 +394,9 @@ export default function POSCustomerModal({
                   <span className="text-xs font-bold text-blue-900">
                     Walk-in Counter Customer (Anonymous)
                   </span>
-                  <span className="text-[11px] text-blue-700 ml-2">
+                  {/* <span className="text-[11px] text-blue-700 ml-2">
                     Supported for Full Payment sales only
-                  </span>
+                  </span> */}
                 </div>
               </div>
               <button
@@ -411,13 +462,13 @@ export default function POSCustomerModal({
 
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="font-bold text-xs text-slate-900 font-sans">
+                            <span className="capitalize font-bold text-md text-slate-900 font-sans">
                               {c.name}
                             </span>
-                            <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">
+                            {/* <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-100 text-slate-500 border border-slate-200">
                               {c.customerCode || c.code}
-                            </span>
-                            <span
+                            </span> */}
+                            {/* <span
                               className={`text-[10px] font-semibold px-2 py-0.2 rounded-full ${c.customerType === 'DISTRIBUTOR'
                                 ? 'bg-purple-100 text-purple-700'
                                 : c.customerType === 'WHOLESALE'
@@ -426,7 +477,7 @@ export default function POSCustomerModal({
                                 }`}
                             >
                               {c.customerType}
-                            </span>
+                            </span> */}
 
                             {isCreditExceeded && (
                               <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold bg-rose-600 text-white animate-pulse">
@@ -444,17 +495,17 @@ export default function POSCustomerModal({
 
                       {/* Right: Credit Summary */}
                       <div className="text-right shrink-0">
-                        <div className="text-xs font-bold text-slate-900">
-                          Due: Rs. {c.currentOutstanding.toLocaleString()}
+                        <div className={`text-md font-black ${c.currentOutstanding > 0 ? 'text-rose-600' : 'text-gray-600'} shrink-0`}>
+                          Balance: Rs. <span className='text-[18px]'>{c.currentOutstanding.toLocaleString()}</span>
                         </div>
-                        <div
+                        {/* <div
                           className={`text-[11px] font-semibold ${isCreditExceeded ? 'text-rose-600 font-bold' : 'text-emerald-700'
                             }`}
                         >
                           {isCreditExceeded
                             ? `Over Limit: Rs. ${overLimitAmount.toLocaleString()}`
                             : `Avail Credit: Rs. ${availableCredit.toLocaleString()}`}
-                        </div>
+                        </div> */}
                         <div className="text-[10px] text-slate-400">
                           Limit: Rs. {c.creditLimit.toLocaleString()}
                         </div>
@@ -575,6 +626,6 @@ export default function POSCustomerModal({
           </form>
         )}
       </div>
-    </div>
+    </div >
   );
 }

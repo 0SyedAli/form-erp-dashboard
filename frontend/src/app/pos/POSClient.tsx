@@ -32,6 +32,7 @@ import {
   useDeleteHeldSaleMutation as useDeleteHeldSaleBackendMutation,
   useCompleteCheckoutMutation as useCompleteBackendCheckoutMutation,
   useCreateCustomerMutation as useCreateCustomerBackendMutation,
+  useGetCustomersQuery as useGetBackendCustomersQuery,
   useGetInvoiceByIdQuery as useGetBackendInvoiceByIdQuery,
   POSCheckoutInput,
 } from '@/store/services/posApi';
@@ -82,8 +83,10 @@ import POSSettingsModal from '@/components/pos/POSSettingsModal';
 import NewSaleConfirmModal from '@/components/pos/NewSaleConfirmModal';
 import PaymentCheckoutModal, { CheckoutSubmitData } from '@/components/pos/PaymentCheckoutModal';
 import Sidebar from '@/components/layout/Sidebar';
+import PendingOfflineSalesModal from '@/components/pos/PendingOfflineSalesModal';
 import { printThermalReceipt } from '@/utils/thermalPrinter';
 import Toast, { ToastMessage } from '@/components/common/Toast';
+import { buildInvoiceTimestamp } from '@/lib/pos/invoiceDate';
 
 function computeDefaultDueDate(days: number = 30): string {
   const d = new Date();
@@ -120,6 +123,9 @@ function POSContent() {
   // Quick Product Search & Add Modal (Image 1 & 2 Sanitary Style)
   const [isSearchModalOpen, setIsSearchModalOpen] = useState<boolean>(false);
 
+  // Pending Offline Sales Details Modal
+  const [isOfflineSalesModalOpen, setIsOfflineSalesModalOpen] = useState<boolean>(false);
+
   // Global keyboard shortcut '/' to open Quick Search Modal
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
@@ -136,9 +142,9 @@ function POSContent() {
   const [offlineSnapshot, setOfflineSnapshot] = useState<POSMasterSnapshot | null>(null);
 
   // Single Consolidated POS Bootstrap Query (Replaces 8 separate parallel queries)
+  // Cache-first Stale-While-Revalidate: Loads instantly from cache on route change with background refresh
   const { data: bootstrapData } = useGetPOSBootstrapQuery(undefined, {
     skip: !isBackendMode,
-    refetchOnMountOrArgChange: true,
   });
 
   // Direct backend branches query skipped in backend mode because pos/bootstrap already returns all branches
@@ -248,11 +254,18 @@ function POSContent() {
     return () => clearTimeout(handler);
   }, [searchQuery]);
 
-  // Progressive Lazy Out-of-Stock Query (Stage 2: Runs seamlessly in background ONLY when user needs out-of-stock or searches)
-  const shouldSkipOutOfStock = !isBackendMode || !bootstrapData || (stockFilter === 'IN_STOCK' && !debouncedSearchQuery.trim());
-  const { currentData: outOfStockData } = useGetPOSOutOfStockQuery(
+  // Progressive Staged Out-of-Stock Query:
+  // Immediately uses cached data on remount so returning from other pages has 0 delay and zero reload!
+  const shouldSkipOutOfStock = !isBackendMode;
+  const { data: outOfStockData } = useGetPOSOutOfStockQuery(
     effectiveStockBranchId ? { branchId: effectiveStockBranchId } : undefined,
-    { skip: shouldSkipOutOfStock, refetchOnMountOrArgChange: true }
+    { skip: shouldSkipOutOfStock }
+  );
+
+  // Eager Background Customers Warmup (Loads right alongside bootstrap and stays in 24h cache)
+  const { data: backendWarmedCustomers = [] } = useGetBackendCustomersQuery(
+    effectiveStockBranchId ? { branchId: effectiveStockBranchId } : undefined,
+    { skip: !isBackendMode }
   );
 
   const { data: backendHeldSales = [] } = useGetBackendHeldSalesQuery(undefined, { skip: !isBackendMode });
@@ -390,15 +403,23 @@ function POSContent() {
     })) as MattressThickness[];
   }, [bootstrapData?.thicknesses, demoThicknesses, offlineSnapshot]);
 
-  // Bootstrap / Offline Customers
+  // Bootstrap / Warmed / Offline Customers
   const masterCustomers: Customer[] = useMemo(() => {
-    const list = bootstrapData?.customers ?? offlineSnapshot?.customers;
+    let list: any[] = [];
+    if (Array.isArray(backendWarmedCustomers) && backendWarmedCustomers.length > 0) {
+      list = backendWarmedCustomers;
+    } else if (Array.isArray(bootstrapData?.customers) && bootstrapData.customers.length > 0) {
+      list = bootstrapData.customers;
+    } else if (Array.isArray(offlineSnapshot?.customers)) {
+      list = offlineSnapshot.customers;
+    }
+
     return (list || []).map((c: any) => ({
       ...c,
       id: String(c.id || c._id || ''),
       _id: String(c.id || c._id || ''),
     })) as Customer[];
-  }, [bootstrapData?.customers, offlineSnapshot?.customers]);
+  }, [backendWarmedCustomers, bootstrapData?.customers, offlineSnapshot?.customers]);
 
   // Fast O(1) Master Metadata Maps to completely eliminate repetitive .find() across thousands of variants
   const { categoryMap, brandMap, sizeMap, thicknessMap } = useMemo(() => {
@@ -804,6 +825,7 @@ function POSContent() {
 
   const [paymentArrangement, setPaymentArrangement] = useState<PaymentArrangement>('FULL');
   const [dueDate, setDueDate] = useState<string>(() => computeDefaultDueDate(30));
+  const [invoiceDate, setInvoiceDate] = useState<string | null>(null);
   const [creditOverride, setCreditOverride] = useState(false);
 
   // Cart State (Persisted in localStorage)
@@ -1243,6 +1265,16 @@ function POSContent() {
     setCreditOverride(false);
   }, []);
 
+  // Reset entire sale state (Cart + Assigned Customer + Sale Type + Payments + Date)
+  const handleResetSale = useCallback(() => {
+    handleClearCart();
+    setSelectedCustomer(null);
+    setSaleType('WALK_IN');
+    setPaymentArrangement('FULL');
+    setDueDate(computeDefaultDueDate(30));
+    setInvoiceDate(null);
+  }, [handleClearCart]);
+
   // Complete Sale (F5) Handler - Validates and Opens Payment Popup Modal
   const handleCompleteSale = () => {
     if (!activeBranch) {
@@ -1316,6 +1348,9 @@ function POSContent() {
       ? selectedCustomer.phone
       : submitData.walkInPhone?.trim() || '';
 
+    const effectiveTimestamp = buildInvoiceTimestamp(invoiceDate);
+    const effectiveIso = effectiveTimestamp.toISOString();
+
     const checkoutPayload: POSCheckoutInput = {
       branchId: activeBranch?.id || (activeBranch as any)?._id || 'MAIN',
       sourceBranchId: isCrossBranch ? effectiveStockBranchId : undefined,
@@ -1330,6 +1365,7 @@ function POSContent() {
       amountReceived: effectivePaid,
       cashReceived: effectivePaid,
       dueDate: outstanding > 0 ? submitData.dueDate || dueDate : undefined,
+      invoiceDate: invoiceDate || !navigator.onLine ? effectiveIso : undefined,
       creditOverride: true,
       creditApprovedBy: currentUser?.name || 'Cashier',
       overrideReason: 'Approved at terminal',
@@ -1368,7 +1404,8 @@ function POSContent() {
       paymentStatus: outstanding <= 0 ? 'PAID' : effectivePaid > 0 ? 'PARTIAL' : 'UNPAID',
       paymentMethod: submitData.paymentMethod as any,
       status: 'COMPLETED' as any,
-      date: new Date().toISOString(),
+      date: effectiveIso,
+      createdAt: effectiveIso,
       salesPerson: currentUser?.name || 'Cashier',
       items: cartItems.map((it) => ({
         productId: it.productId,
@@ -1420,7 +1457,7 @@ function POSContent() {
         duration: 3500,
       });
     }
-    handleClearCart();
+    handleResetSale();
     setEditingInvoice(null);
     if (editInvoiceId) {
       router.replace('/pos');
@@ -1470,6 +1507,7 @@ function POSContent() {
           saleType,
           paymentArrangement,
           items: cartItems.map((item) => ({
+            variantId: item.variantId,
             sku: item.sku,
             productId: item.productId,
             productName: item.productName,
@@ -1486,7 +1524,7 @@ function POSContent() {
           notes: `${saleType} held sale`,
         }).unwrap();
 
-        handleClearCart();
+        handleResetSale();
         alert('Sale has been put on hold successfully. You can resume it anytime (F3).');
         return;
       }
@@ -1505,7 +1543,7 @@ function POSContent() {
         items: cartItems,
       }).unwrap();
 
-      handleClearCart();
+      handleResetSale();
       alert('Sale has been put on hold successfully. You can resume it anytime (F3).');
     } catch (err: any) {
       const errorMsg =
@@ -1519,7 +1557,12 @@ function POSContent() {
 
   // Resume Held Sale Handler
   const handleResumeSale = (heldSale: HeldSale) => {
-    setCartItems(heldSale.items);
+    const restoredItems = (heldSale.items || []).map((it: any, idx: number) => ({
+      ...it,
+      variantId: it.variantId || it.sku || it.productId || `item-${Date.now()}-${idx}`,
+      availableStock: it.availableStock ?? 9999,
+    }));
+    setCartItems(restoredItems);
     setDiscountAmount(heldSale.discountAmount || 0);
     const saleId = (heldSale as any)._id || heldSale.id;
     if (isBackendMode) {
@@ -1535,11 +1578,7 @@ function POSContent() {
     if (cartItems.length > 0) {
       setIsNewSaleConfirmOpen(true);
     } else {
-      handleClearCart();
-      setSaleType('WALK_IN');
-      setSelectedCustomer(null);
-      setPaymentArrangement('FULL');
-      setDueDate(computeDefaultDueDate(30));
+      handleResetSale();
     }
   };
 
@@ -1775,6 +1814,7 @@ function POSContent() {
         pendingOfflineCount={pendingCount}
         isSyncing={isSyncing}
         onSyncClick={triggerSync}
+        onOpenOfflineSalesModal={() => setIsOfflineSalesModalOpen(true)}
         onRefreshClick={handleHardRefresh}
         isRefreshing={isRefreshing}
         refreshDisabled={!isOnline || isCheckingOut || isSyncing}
@@ -1792,7 +1832,7 @@ function POSContent() {
           <button
             type="button"
             onClick={() => {
-              handleClearCart();
+              handleResetSale();
               setEditingInvoice(null);
               router.replace('/pos');
             }}
@@ -1912,6 +1952,8 @@ function POSContent() {
             onDueDateChange={setDueDate}
             creditOverride={creditOverride}
             onCreditOverrideChange={setCreditOverride}
+            invoiceDate={invoiceDate}
+            onInvoiceDateChange={setInvoiceDate}
           />
         </div>
 
@@ -2042,7 +2084,7 @@ function POSContent() {
         cashierName={currentUser?.name || 'Admin'}
         onStartNewSale={() => {
           setIsReceiptModalOpen(false);
-          handleClearCart();
+          handleResetSale();
         }}
       />
 
@@ -2053,6 +2095,18 @@ function POSContent() {
         heldSales={heldSales}
         onResumeSale={handleResumeSale}
         onDeleteHeldSale={(id) => deleteHeldSaleMutation(id)}
+      />
+
+      {/* 9b. Pending Offline Sales Inspection Modal */}
+      <PendingOfflineSalesModal
+        isOpen={isOfflineSalesModalOpen}
+        onClose={() => setIsOfflineSalesModalOpen(false)}
+        pendingSales={pendingSales}
+        isSyncing={isSyncing}
+        onSyncNow={async () => {
+          await triggerSync();
+          setIsOfflineSalesModalOpen(false);
+        }}
       />
 
       {/* 10. POS Settings Modal */}
@@ -2093,7 +2147,7 @@ function POSContent() {
         }}
         onDiscardAndStartNew={() => {
           setIsNewSaleConfirmOpen(false);
-          handleClearCart();
+          handleResetSale();
         }}
       />
 

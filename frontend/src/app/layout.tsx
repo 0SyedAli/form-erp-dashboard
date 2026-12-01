@@ -3,6 +3,7 @@ import { Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
 import StoreProvider from '@/store/StoreProvider';
 import ServiceWorkerRegister from '@/components/common/ServiceWorkerRegister';
+import GlobalKeyboardShortcuts from '@/components/common/GlobalKeyboardShortcuts';
 
 export const dynamic = 'force-dynamic';
 
@@ -32,6 +33,7 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col bg-canvas text-gray-900 font-sans">
         <StoreProvider>
           <ServiceWorkerRegister />
+          <GlobalKeyboardShortcuts />
           {children}
         </StoreProvider>
       </body>

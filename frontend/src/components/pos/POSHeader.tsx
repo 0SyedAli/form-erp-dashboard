@@ -35,6 +35,7 @@ interface POSHeaderProps {
   pendingOfflineCount?: number;
   isSyncing?: boolean;
   onSyncClick?: () => void;
+  onOpenOfflineSalesModal?: () => void;
   onRefreshClick: () => void;
   isRefreshing: boolean;
   refreshDisabled: boolean;
@@ -60,6 +61,7 @@ export default function POSHeader({
   pendingOfflineCount = 0,
   isSyncing = false,
   onSyncClick,
+  onOpenOfflineSalesModal,
   onRefreshClick,
   isRefreshing,
   refreshDisabled,
@@ -123,9 +125,15 @@ export default function POSHeader({
 
       {/* Right: Quick Action Buttons matching reference screenshot */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {/* Offline / Online Status Badge */}
+        {/* Offline / Online Status Badge (Clickable to view offline sales) */}
         {!displayOnline ? (
-          <div className="flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs font-semibold select-none shadow-2xs" suppressHydrationWarning>
+          <button
+            type="button"
+            onClick={onOpenOfflineSalesModal}
+            className="flex items-center gap-1.5 px-2.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-xl text-xs font-semibold select-none shadow-2xs transition-all cursor-pointer active:scale-95"
+            title="Click to view pending offline sales"
+            suppressHydrationWarning
+          >
             <WifiOff className="w-3.5 h-3.5 text-amber-600 animate-pulse" />
             <span>Offline Mode</span>
             {pendingOfflineCount > 0 && (
@@ -133,17 +141,29 @@ export default function POSHeader({
                 {pendingOfflineCount}
               </span>
             )}
-          </div>
-        ) : pendingOfflineCount > 0 ? (
-          <button
-            onClick={onSyncClick}
-            disabled={isSyncing}
-            className="flex items-center gap-1.5 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 rounded-xl text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
-            title="Click to sync offline sales to server"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isSyncing ? 'animate-spin' : ''}`} />
-            <span>{isSyncing ? 'Syncing...' : `Sync ${pendingOfflineCount} Sale${pendingOfflineCount > 1 ? 's' : ''}`}</span>
           </button>
+        ) : pendingOfflineCount > 0 ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onOpenOfflineSalesModal}
+              className="flex items-center gap-1 px-2.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-xl text-xs font-semibold cursor-pointer transition-all shadow-2xs"
+              title="Click to view offline sales details"
+            >
+              <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+              <span>{pendingOfflineCount} Offline</span>
+            </button>
+            <button
+              type="button"
+              onClick={onSyncClick}
+              disabled={isSyncing}
+              className="flex items-center gap-1.5 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 rounded-xl text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
+              title="Click to sync offline sales to server"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Syncing...' : 'Sync'}</span>
+            </button>
+          </div>
         ) : (
           <div className="hidden lg:flex items-center gap-1.5 px-2 py-0.5 bg-emerald-50 border border-emerald-100 text-emerald-700 rounded-lg text-[11px] font-medium select-none" suppressHydrationWarning>
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />

@@ -95,8 +95,9 @@ export const config = {
      * - _next/image (image optimization files)
      * - favicon.ico (favicon)
      * - manifest.json (PWA manifest)
+     * - sw.js, workbox, etc. (Service Worker files must never be intercepted or redirected)
      * - static assets in public/ (images, icons, etc.)
      */
-    '/((?!api|_next/static|_next/image|favicon\\.ico|manifest\\.json|assets/|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|woff|woff2)$).*)',
+    '/((?!api|_next/static|_next/image|favicon\\.ico|manifest\\.json|sw\\.js|workbox-.*\\.js|assets/|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|woff|woff2)$).*)',
   ],
 };

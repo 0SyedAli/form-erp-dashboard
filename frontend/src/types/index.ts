@@ -726,6 +726,7 @@ export interface POSCheckoutInput {
   paymentArrangement?: PaymentArrangement;
   appliedPriceList?: PriceListType;
   dueDate?: string;
+  invoiceDate?: string;
   creditOverride?: boolean;
   creditApprovedBy?: string;
   items: POSCheckoutItemInput[];

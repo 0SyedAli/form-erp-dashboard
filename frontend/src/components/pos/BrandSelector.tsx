@@ -125,23 +125,23 @@ export default function BrandSelector({
                 }`}
             >
               {/* Brand Logo / Artwork preview */}
-              <div className="h-7 flex items-center justify-center mb-0.5">
+              {/* <div className="h-7 flex items-center justify-center mb-0.5">
                 {renderBrandVisual(brand)}
-              </div>
+              </div> */}
 
               {/* Brand Name & Info */}
               <div className="w-full text-center">
                 <p
-                  className={`text-xs font-bold truncate leading-tight uppercase ${!hasStock ? 'text-slate-400' : isSelected ? 'text-[#1a73e8]' : 'text-slate-900'
+                  className={`text-md font-black truncate leading-tight uppercase ${!hasStock ? 'text-slate-400' : isSelected ? 'text-[#1a73e8]' : 'text-slate-900'
                     }`}
                 >
                   {brand.name}
                 </p>
-                <p className="text-[10px] leading-tight truncate">
+                <p className="text-[12px] leading-tight truncate">
                   {!hasStock ? (
                     <span className="text-red-500 font-bold">Out of stock</span>
                   ) : (
-                    <span className="text-emerald-700 font-semibold">{stock} in stock</span>
+                    <span className="text-emerald-700 font-black">In Stock</span>
                   )}
                 </p>
               </div>

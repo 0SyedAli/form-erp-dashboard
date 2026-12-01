@@ -773,8 +773,21 @@ export class PosService {
         skuQuantityMap.set(skuKey, (skuQuantityMap.get(skuKey) || 0) + item.quantity);
       }
 
+      // Resolve Effective Invoice Timestamp (supports backdated previous dates while preserving exact creation time)
+      let effectiveInvoiceDate = new Date();
+      if (input.invoiceDate) {
+        const parsed = new Date(input.invoiceDate);
+        if (isNaN(parsed.getTime())) {
+          throw new AppError('Invalid invoice date provided.', 400, 'INVALID_INVOICE_DATE');
+        }
+        if (parsed.getTime() > Date.now() + 15 * 60 * 1000) {
+          throw new AppError('Invoice date cannot be set in the future.', 400, 'FUTURE_INVOICE_DATE');
+        }
+        effectiveInvoiceDate = parsed;
+      }
+
       // Generate Invoice Reference early for movement tracking & audit log
-      const invoiceNumber = await generateDailySequence('INV', session);
+      const invoiceNumber = await generateDailySequence('INV', session, effectiveInvoiceDate);
 
       // If credit override was applied, record an immutable audit log entry
       if (isCreditOverrideApplied) {
@@ -840,7 +853,7 @@ export class PosService {
         }
 
         // Create immutable audit ledger movement entry
-        const movementNumber = await generateDailySequence('MOV-POS', session);
+        const movementNumber = await generateDailySequence('MOV-POS', session, effectiveInvoiceDate);
         await StockMovement.create(
           [
             {
@@ -860,7 +873,7 @@ export class PosService {
                 ? `Cross-branch POS sale for terminal ${effectiveBranchId} (${input.saleType})`
                 : `POS sale checkout (${input.saleType})`,
               performedBy: userContext.loginId,
-              timestamp: new Date(),
+              timestamp: effectiveInvoiceDate,
             },
           ],
           { session }
@@ -907,6 +920,7 @@ export class PosService {
             cashierName: userContext.loginId,
             notes: input.notes,
             idempotencyKey: input.idempotencyKey,
+            createdAt: effectiveInvoiceDate,
           },
         ],
         { session }
@@ -930,7 +944,7 @@ export class PosService {
               runningBalance: newOutstanding,
               narration: `POS Invoice #${invoiceNumber} (${input.saleType}) - Invoiced: Rs. ${totalRupees.toLocaleString()}, Received: Rs. ${paidAmountRupees.toLocaleString()}, Outstanding: Rs. ${balanceDueRupees.toLocaleString()}`,
               performedBy: userContext.loginId,
-              timestamp: new Date(),
+              timestamp: effectiveInvoiceDate,
             },
           ],
           { session }
@@ -939,7 +953,7 @@ export class PosService {
 
       // 11. Record Payment Document for Cash/Card/Bank received
       if (paidAmountRupees > 0) {
-        const paymentNumber = await generateDailySequence('PAY', session);
+        const paymentNumber = await generateDailySequence('PAY', session, effectiveInvoiceDate);
         await Payment.create(
           [
             {
@@ -952,7 +966,8 @@ export class PosService {
               reference: invoiceNumber,
               notes: `Payment for POS invoice ${invoiceNumber}`,
               collectedBy: userContext.loginId,
-              paymentDate: new Date(),
+              paymentDate: effectiveInvoiceDate,
+              createdAt: effectiveInvoiceDate,
             },
           ],
           { session }

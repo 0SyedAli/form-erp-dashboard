@@ -2,6 +2,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 import { SALE_TYPES, SaleType, PAYMENT_ARRANGEMENTS, PaymentArrangement } from '../constants/index.js';
 
 export interface IHeldCartItem {
+  variantId?: string;
   sku: string;
   productId?: string;
   productName: string;
@@ -34,6 +35,7 @@ export interface IHeldSale extends Document {
 
 const HeldCartItemSchema = new Schema<IHeldCartItem>(
   {
+    variantId: { type: String },
     sku: { type: String, required: true },
     productId: { type: String },
     productName: { type: String, required: true },

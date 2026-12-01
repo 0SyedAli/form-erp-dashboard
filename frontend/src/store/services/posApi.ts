@@ -84,6 +84,7 @@ export interface POSCheckoutInput {
   amountReceived?: number;
   cashReceived?: number;
   dueDate?: string;
+  invoiceDate?: string;
   creditOverride?: boolean;
   creditApprovedBy?: string;
   overrideReason?: string;
@@ -166,6 +167,7 @@ export interface SalesInvoice {
   amountDue: number;
   changeAmount?: number;
   dueDate?: string;
+  invoiceDate?: string;
   creditOverride?: boolean;
   creditApprovedBy?: string;
   overrideReason?: string;
@@ -322,7 +324,7 @@ export const posApi = createApi({
       },
       transformResponse: (response: ApiResponse<POSBootstrapResponse>) => response.data,
       providesTags: ['POSCatalogue'],
-      keepUnusedDataFor: 3600,
+      keepUnusedDataFor: 86400,
     }),
 
     // 0b. POS Out of Stock Products & Variants (Lazy progressive background load)
@@ -338,7 +340,7 @@ export const posApi = createApi({
       },
       transformResponse: (response: ApiResponse<{ products: any[]; variants: any[] }>) => response.data,
       providesTags: ['POSCatalogue'],
-      keepUnusedDataFor: 3600,
+      keepUnusedDataFor: 86400,
     }),
 
     getPOSCatalogue: builder.query<
@@ -512,7 +514,7 @@ export const posApi = createApi({
       providesTags: ['SalesInvoice'],
     }),
 
-    // 6. Customers
+    // 6. Customers (24h permanent cache retention for zero-reload instant access)
     getCustomers: builder.query<
       CustomerData[],
       {
@@ -530,6 +532,7 @@ export const posApi = createApi({
       }),
       transformResponse: (response: ApiResponse<CustomerData[]>) => response.data,
       providesTags: ['Customer'],
+      keepUnusedDataFor: 86400,
     }),
 
     getCustomerById: builder.query<CustomerData, string>({

@@ -51,17 +51,18 @@ export default function HeldSalesModal({
               </p>
             </div>
           ) : (
-            heldSales.map((sale) => {
+            heldSales.map((sale, index) => {
               const formattedTime = new Intl.DateTimeFormat('en-GB', {
                 dateStyle: 'medium',
                 timeStyle: 'short',
               }).format(new Date(sale.createdAt));
 
               const itemCount = sale.items.reduce((s, it) => s + it.quantity, 0);
+              const saleKey = (sale as any)._id || sale.id || `held-${index}`;
 
               return (
                 <div
-                  key={sale.id}
+                  key={saleKey}
                   className="bg-white rounded-xl border border-slate-200 p-4 shadow-2xs hover:border-slate-300 transition-all flex flex-col gap-3"
                 >
                   <div className="flex items-start justify-between">
@@ -108,7 +109,7 @@ export default function HeldSalesModal({
                   <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                     <button
                       type="button"
-                      onClick={() => onDeleteHeldSale(sale.id)}
+                      onClick={() => onDeleteHeldSale((sale as any)._id || sale.id)}
                       className="px-3 py-1.5 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 rounded-lg font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
