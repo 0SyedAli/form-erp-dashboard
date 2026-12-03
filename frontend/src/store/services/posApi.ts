@@ -34,18 +34,33 @@ export interface POSCatalogueItem {
   inStock: boolean;
 }
 
+export type POSRawRecord = Record<string, unknown>;
+
+export interface POSBranchRecord extends POSRawRecord {
+  id: string;
+  _id?: string;
+  name?: string;
+  code?: string;
+  shopNumber?: string;
+  city?: string;
+  address?: string;
+  phone?: string;
+  type?: string;
+  isActive?: boolean;
+}
+
 export interface POSBootstrapResponse {
   versionHash: string;
-  branches: any[];
-  brands: any[];
-  categories: any[];
-  productLines: any[];
-  sizes: any[];
-  thicknesses: any[];
-  products: any[];
-  variants: any[];
-  inventoryBalances: any[];
-  customers?: any[];
+  branches: POSRawRecord[];
+  brands: POSRawRecord[];
+  categories: POSRawRecord[];
+  productLines: POSRawRecord[];
+  sizes: POSRawRecord[];
+  thicknesses: POSRawRecord[];
+  products: POSRawRecord[];
+  variants: POSRawRecord[];
+  inventoryBalances: POSRawRecord[];
+  customers?: POSRawRecord[];
   serverTime: string;
 }
 
@@ -301,13 +316,14 @@ export const posApi = createApi({
   ],
   endpoints: (builder) => ({
     // 1. POS Catalogue
-    getBranches: builder.query<any[], void>({
+    getBranches: builder.query<POSBranchRecord[], void>({
       query: () => '/branches',
-      transformResponse: (response: ApiResponse<any[]>) =>
+      transformResponse: (response: ApiResponse<POSRawRecord[]>) =>
         (response.data || []).map((b) => ({
           ...b,
-          id: b.id || b._id || '',
-        })),
+          id: String(b.id || b._id || ''),
+        })) as POSBranchRecord[],
+      keepUnusedDataFor: 3600,
     }),
 
     // 0. POS Unified Bootstrap (Single round-trip, lean snapshot)
@@ -329,7 +345,7 @@ export const posApi = createApi({
 
     // 0b. POS Out of Stock Products & Variants (Lazy progressive background load)
     getPOSOutOfStock: builder.query<
-      { products: any[]; variants: any[] },
+      { products: POSRawRecord[]; variants: POSRawRecord[] },
       { branchId?: string } | void
     >({
       query: (params) => {
@@ -338,7 +354,8 @@ export const posApi = createApi({
         const queryStr = queryParams.toString();
         return `/pos/out-of-stock${queryStr ? `?${queryStr}` : ''}`;
       },
-      transformResponse: (response: ApiResponse<{ products: any[]; variants: any[] }>) => response.data,
+      transformResponse: (response: ApiResponse<{ products: POSRawRecord[]; variants: POSRawRecord[] }>) =>
+        response.data,
       providesTags: ['POSCatalogue'],
       keepUnusedDataFor: 86400,
     }),
@@ -371,7 +388,7 @@ export const posApi = createApi({
 
     // 3. Complete Checkout Mutation
     completeCheckout: builder.mutation<
-      { invoice: SalesInvoice; stockMovements: any[]; ledgerEntry?: any },
+      { invoice: SalesInvoice; stockMovements: POSRawRecord[]; ledgerEntry?: POSRawRecord },
       POSCheckoutInput
     >({
       query: (body) => ({
@@ -380,7 +397,11 @@ export const posApi = createApi({
         body,
       }),
       transformResponse: (
-        response: ApiResponse<{ invoice: SalesInvoice; stockMovements: any[]; ledgerEntry?: any }>
+        response: ApiResponse<{
+          invoice: SalesInvoice;
+          stockMovements: POSRawRecord[];
+          ledgerEntry?: POSRawRecord;
+        }>
       ) => response.data,
       async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
         try {
@@ -470,9 +491,9 @@ export const posApi = createApi({
       providesTags: (_result, _error, id) => [{ type: 'SalesInvoice', id }],
     }),
 
-    getInvoiceReceipt: builder.query<any, string>({
+    getInvoiceReceipt: builder.query<POSRawRecord, string>({
       query: (id) => `/sales/invoices/${encodeURIComponent(id)}/receipt`,
-      transformResponse: (response: ApiResponse<any>) => response.data,
+      transformResponse: (response: ApiResponse<POSRawRecord>) => response.data,
       providesTags: (_result, _error, id) => [{ type: 'SalesInvoice', id }],
     }),
 
@@ -574,7 +595,7 @@ export const posApi = createApi({
     }),
 
     getCustomerOutstandingInvoices: builder.query<
-      { customer: any; invoices: any[]; totalOutstanding: number },
+      { customer: CustomerData; invoices: SalesInvoice[]; totalOutstanding: number },
       { id: string; branchId?: string } | string
     >({
       query: (arg) => {
@@ -585,7 +606,13 @@ export const posApi = createApi({
           params: branchId ? { branchId } : undefined,
         };
       },
-      transformResponse: (response: ApiResponse<any>) => response.data,
+      transformResponse: (
+        response: ApiResponse<{
+          customer: CustomerData;
+          invoices: SalesInvoice[];
+          totalOutstanding: number;
+        }>
+      ) => response.data,
       providesTags: ['SalesInvoice'],
     }),
 
@@ -636,21 +663,21 @@ export const posApi = createApi({
       providesTags: (_result, _error, id) => [{ type: 'PaymentCollection', id }],
     }),
 
-    getCollectionReceipt: builder.query<any, string>({
+    getCollectionReceipt: builder.query<POSRawRecord, string>({
       query: (id) => `/collections/${encodeURIComponent(id)}/receipt`,
-      transformResponse: (response: ApiResponse<any>) => response.data,
+      transformResponse: (response: ApiResponse<POSRawRecord>) => response.data,
       providesTags: (_result, _error, id) => [{ type: 'PaymentCollection', id }],
     }),
 
-    getOutstandingSummary: builder.query<any, void>({
+    getOutstandingSummary: builder.query<POSRawRecord, void>({
       query: () => '/collections/outstanding',
-      transformResponse: (response: ApiResponse<any>) => response.data,
+      transformResponse: (response: ApiResponse<POSRawRecord>) => response.data,
       providesTags: ['PaymentCollection', 'SalesInvoice', 'Customer'],
     }),
 
-    getOverdueSummary: builder.query<any, void>({
+    getOverdueSummary: builder.query<POSRawRecord, void>({
       query: () => '/collections/overdue',
-      transformResponse: (response: ApiResponse<any>) => response.data,
+      transformResponse: (response: ApiResponse<POSRawRecord>) => response.data,
       providesTags: ['PaymentCollection', 'SalesInvoice'],
     }),
   }),

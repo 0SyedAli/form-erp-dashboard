@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { User, Calendar, Store, Circle } from 'lucide-react';
+import { useIsHydrated } from '@/lib/offline/posOfflineSync';
 
 interface POSFooterProps {
   cashierName?: string;
@@ -18,23 +19,14 @@ export default function POSFooter({
   isOnline = true,
   pendingOfflineCount = 0,
 }: POSFooterProps) {
-  const [isMounted, setIsMounted] = useState(false);
-  const [formattedDate, setFormattedDate] = useState('26 Apr 2025');
-
-  useEffect(() => {
-    setIsMounted(true);
-    try {
-      setFormattedDate(
-        new Intl.DateTimeFormat('en-GB', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric',
-        }).format(new Date())
-      );
-    } catch {
-      // Keep initial formatted fallback
-    }
-  }, []);
+  const isMounted = useIsHydrated();
+  const formattedDate = isMounted
+    ? new Intl.DateTimeFormat('en-GB', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      }).format(new Date())
+    : '---';
 
   const displayOnline = isMounted ? isOnline : true;
   const displayCashier = cashierName || 'Admin';

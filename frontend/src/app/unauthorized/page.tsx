@@ -1,11 +1,9 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { useAppDispatch, useAppSelector } from '@/store';
-import { logout } from '@/store/slices/authSlice';
-import { clearAuthCookies } from '@/utils/authCookies';
+import { performLogout } from '@/utils/performLogout';
 import {
   ShieldAlert,
   Building2,
@@ -15,14 +13,14 @@ import {
 } from 'lucide-react';
 
 export default function UnauthorizedPage() {
-  const router = useRouter();
   const dispatch = useAppDispatch();
   const currentUser = useAppSelector((state) => state.auth.currentUser);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  const handleLogout = () => {
-    clearAuthCookies();
-    dispatch(logout());
-    router.push('/login');
+  const handleLogout = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    await performLogout(dispatch);
   };
 
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
@@ -56,16 +54,16 @@ export default function UnauthorizedPage() {
             </span>
             <div className="flex items-center justify-between">
               <span className="font-bold text-gray-900 text-sm">
-                {currentUser?.name || (currentUser as any)?.loginId || 'Authenticated User'}
+                {currentUser?.name || (currentUser as { loginId?: string } | null)?.loginId || 'Authenticated User'}
               </span>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800">
                 {currentUser?.role || 'BRANCH'}
               </span>
             </div>
-            {(currentUser as any)?.assignedBranchName && (
+            {(currentUser as { assignedBranchName?: string } | null)?.assignedBranchName && (
               <div className="flex items-center gap-1.5 text-gray-600 pt-1">
                 <Building2 className="w-3.5 h-3.5 text-gray-400" />
-                <span>Assigned Branch: <strong>{(currentUser as any).assignedBranchName}</strong></span>
+                <span>Assigned Branch: <strong>{(currentUser as { assignedBranchName?: string }).assignedBranchName}</strong></span>
               </div>
             )}
           </div>
@@ -91,11 +89,13 @@ export default function UnauthorizedPage() {
             )}
 
             <button
+              type="button"
+              disabled={isLoggingOut}
               onClick={handleLogout}
-              className="w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:bg-gray-50 text-xs font-semibold text-gray-700 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:bg-gray-50 disabled:opacity-60 text-xs font-semibold text-gray-700 transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <LogOut className="w-4 h-4 text-gray-500" />
-              <span>Sign Out</span>
+              <span>{isLoggingOut ? 'Signing Out...' : 'Sign Out'}</span>
             </button>
           </div>
         </div>

@@ -4,6 +4,7 @@ import './globals.css';
 import StoreProvider from '@/store/StoreProvider';
 import ServiceWorkerRegister from '@/components/common/ServiceWorkerRegister';
 import GlobalKeyboardShortcuts from '@/components/common/GlobalKeyboardShortcuts';
+import OfflineRedirectOverlay from '@/components/common/OfflineRedirectOverlay';
 
 export const dynamic = 'force-dynamic';
 
@@ -34,6 +35,7 @@ export default function RootLayout({
         <StoreProvider>
           <ServiceWorkerRegister />
           <GlobalKeyboardShortcuts />
+          <OfflineRedirectOverlay />
           {children}
         </StoreProvider>
       </body>

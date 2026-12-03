@@ -61,7 +61,9 @@ export default function PaymentCheckoutModal({
   const [activeTab, setActiveTab] = useState<'PAID' | 'CREDIT'>('PAID');
 
   // 2. Paid Tab State
-  const [receivedInput, setReceivedInput] = useState<string>('');
+  const [receivedInput, setReceivedInput] = useState<string>(
+    totalAmount > 0 ? String(totalAmount) : '0'
+  );
   const [paidPaymentMethod, setPaidPaymentMethod] = useState<PaymentMethod>('CASH');
   const [applyShortfallAsConcession, setApplyShortfallAsConcession] = useState<boolean>(true);
 
@@ -70,8 +72,8 @@ export default function PaymentCheckoutModal({
   const [creditPaymentMethod, setCreditPaymentMethod] = useState<PaymentMethod>('CASH');
 
   // 4. Walk-in Customer Info
-  const [walkInName, setWalkInName] = useState<string>('');
-  const [walkInPhone, setWalkInPhone] = useState<string>('');
+  const [walkInName, setWalkInName] = useState<string>(selectedCustomer?.name || '');
+  const [walkInPhone, setWalkInPhone] = useState<string>(selectedCustomer?.phone || '');
 
   // 5. Due Date (default 30 days)
   const [dueDate, setDueDate] = useState<string>(() => {
@@ -79,27 +81,6 @@ export default function PaymentCheckoutModal({
     d.setDate(d.getDate() + 30);
     return d.toISOString().split('T')[0];
   });
-
-  // Reset / synchronize state whenever modal opens or totalAmount changes
-  useEffect(() => {
-    if (isOpen) {
-      setActiveTab('PAID');
-      setReceivedInput(totalAmount > 0 ? String(totalAmount) : '0');
-      setPaidPaymentMethod('CASH');
-      setApplyShortfallAsConcession(true);
-
-      setCreditAdvanceInput('0');
-      setCreditPaymentMethod('CASH');
-
-      if (selectedCustomer) {
-        setWalkInName(selectedCustomer.name || '');
-        setWalkInPhone(selectedCustomer.phone || '');
-      } else {
-        setWalkInName('');
-        setWalkInPhone('');
-      }
-    }
-  }, [isOpen, totalAmount, selectedCustomer]);
 
   // Derived effective received amount in Paid tab
   const parsedReceived = useMemo(() => {

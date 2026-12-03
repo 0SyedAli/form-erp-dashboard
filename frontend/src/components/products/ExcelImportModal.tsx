@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import {
   Upload,
@@ -63,40 +63,26 @@ export default function ExcelImportModal({
   });
   const availableBranches = propBranches && propBranches.length > 0 ? propBranches : fetchedBranches;
 
-  const [selectedBranchId, setSelectedBranchId] = useState<string>(() => {
+  const defaultBranchId = useMemo(() => {
     if (!isSuperAdmin) {
-      return currentUser?.assignedBranchId || (currentUser as any)?.branchId || '';
+      return currentUser?.assignedBranchId || (currentUser as { branchId?: string })?.branchId || '';
     }
-    return initialBranchId || '';
-  });
-
-  // Track previous isOpen state so we only initialize branch when modal opens
-  const prevIsOpenRef = useRef(isOpen);
-  useEffect(() => {
-    if (isOpen && !prevIsOpenRef.current) {
-      if (!isSuperAdmin) {
-        setSelectedBranchId(currentUser?.assignedBranchId || (currentUser as any)?.branchId || '');
-      } else if (initialBranchId) {
-        setSelectedBranchId(initialBranchId);
-      } else if (availableBranches.length > 0) {
-        const dura = availableBranches.find(
-          (b) => b.name?.toLowerCase().includes('dura') || b.code?.toLowerCase().includes('312')
-        );
-        setSelectedBranchId(dura ? dura.id : availableBranches[0].id);
-      }
-    }
-    prevIsOpenRef.current = isOpen;
-  }, [isOpen, initialBranchId, isSuperAdmin, availableBranches, currentUser]);
-
-  // Fallback if availableBranches loads after modal is already opened and no branch selected yet
-  useEffect(() => {
-    if (isSuperAdmin && !selectedBranchId && availableBranches.length > 0) {
+    if (initialBranchId) return initialBranchId;
+    if (availableBranches.length > 0) {
       const dura = availableBranches.find(
         (b) => b.name?.toLowerCase().includes('dura') || b.code?.toLowerCase().includes('312')
       );
-      setSelectedBranchId(dura ? dura.id : availableBranches[0].id);
+      return dura ? dura.id : availableBranches[0].id;
     }
-  }, [isSuperAdmin, selectedBranchId, availableBranches]);
+    return '';
+  }, [isSuperAdmin, currentUser, initialBranchId, availableBranches]);
+
+  const [branchOverride, setBranchOverride] = useState<string>('');
+  const selectedBranchId = isSuperAdmin ? (branchOverride || defaultBranchId) : defaultBranchId;
+
+  const setSelectedBranchId = (branchId: string) => {
+    setBranchOverride(branchId);
+  };
 
   const activeBranchObj = availableBranches.find((b) => b.id === selectedBranchId);
 

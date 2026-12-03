@@ -8,7 +8,7 @@ import { authenticate } from '../../middleware/auth.middleware.js';
 export const authRoutes = Router();
 
 authRoutes.post('/login', authRateLimiter, validateRequest(loginSchema), AuthController.login);
-authRoutes.post('/logout', authenticate, AuthController.logout);
+authRoutes.post('/logout', AuthController.logout);
 authRoutes.get('/me', authenticate, AuthController.me);
 authRoutes.post(
   '/change-password',

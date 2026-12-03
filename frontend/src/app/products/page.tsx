@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useState, Suspense, useMemo } from 'react';
+import React, { useState, Suspense, useMemo, useCallback } from 'react';
 import Link from 'next/link';
-import AppLayout from '@/components/layout/AppLayout';
-import { useAppSelector, RootState } from '@/store';
+import dynamic from 'next/dynamic';
+import { useAppSelector, useAppDispatch, RootState } from '@/store';
 import { hasPermission } from '@/lib/permissions';
 import {
   useGetProductsQuery,
@@ -13,9 +13,12 @@ import {
   useGetSkusQuery as useGetBackendSkusQuery,
   useGetBranchesQuery as useGetBackendBranchesQuery,
 } from '@/store/services/catalogueApi';
+import {
+  setProductsBranchId,
+  setProductsPendingToast,
+} from '@/store/slices/productsUiSlice';
 import Toast, { ToastMessage } from '@/components/common/Toast';
 import ProductsTab from '@/components/products/ProductsTab';
-import ExcelImportModal from '@/components/products/ExcelImportModal';
 import {
   Plus,
   Settings,
@@ -23,18 +26,32 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 
+// Lazy-load ExcelImportModal so the ~1MB xlsx dependency is only downloaded when opened
+const ExcelImportModal = dynamic(
+  () => import('@/components/products/ExcelImportModal'),
+  { ssr: false }
+);
+
 function ProductsPageContent() {
+  const dispatch = useAppDispatch();
   const currentUser = useAppSelector((state: RootState) => state.auth.currentUser);
+  const selectedBranchId = useAppSelector((state: RootState) => state.productsUi.selectedBranchId);
+  const pendingToast = useAppSelector((state: RootState) => state.productsUi.pendingToast);
+
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const assignedBranchId = currentUser?.assignedBranchId;
+  const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE === 'backend';
 
-  const { data: branches = [] } = useGetBackendBranchesQuery(undefined, { skip: !isSuperAdmin });
+  const { data: branches = [] } = useGetBackendBranchesQuery(undefined, {
+    skip: !isSuperAdmin || !isBackendMode,
+  });
 
   const duraBranch = useMemo(() => {
-    return branches.find((b) =>
-      b.name?.toLowerCase().includes('dura') ||
-      b.code?.toLowerCase().includes('312') ||
-      (b as any).shopNumber?.toLowerCase().includes('312')
+    return branches.find(
+      (b) =>
+        b.name?.toLowerCase().includes('dura') ||
+        b.code?.toLowerCase().includes('312') ||
+        (b as { shopNumber?: string }).shopNumber?.toLowerCase().includes('312')
     );
   }, [branches]);
 
@@ -45,18 +62,11 @@ function ProductsPageContent() {
     return '';
   }, [isSuperAdmin, assignedBranchId, duraBranch, branches]);
 
-  const [selectedBranchId, setSelectedBranchId] = useState<string>(() => {
-    if (!isSuperAdmin && assignedBranchId) return assignedBranchId;
-    return '';
-  });
+  const resolvedBranchId = !isSuperAdmin
+    ? (assignedBranchId || '')
+    : (selectedBranchId || defaultBranchId);
 
-  React.useEffect(() => {
-    if (!selectedBranchId && defaultBranchId) {
-      setSelectedBranchId(defaultBranchId);
-    }
-  }, [defaultBranchId, selectedBranchId]);
-
-  const effectiveBranchId = !isSuperAdmin ? assignedBranchId : (selectedBranchId || undefined);
+  const effectiveBranchId = resolvedBranchId || undefined;
 
   // Access control
   const canManageCatalogue = hasPermission(currentUser, 'catalogue:manage');
@@ -65,9 +75,8 @@ function ProductsPageContent() {
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
-  const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE === 'backend';
 
-  // High-performance shared catalogue query (Deduplicated with ProductsTab to execute only 1 network call)
+  // Deduplicated with ProductsTab (executes only 1 cached network call)
   const { data: demoProducts = [] } = useGetProductsQuery(undefined, { skip: isBackendMode });
   const { data: demoVariants = [] } = useGetVariantsQuery(undefined, { skip: isBackendMode });
   const { data: backendSkusResponse } = useGetBackendSkusQuery(
@@ -75,53 +84,79 @@ function ProductsPageContent() {
     { skip: !isBackendMode || (isSuperAdmin && !effectiveBranchId) }
   );
 
-  const rawBackendSkus: any[] = useMemo(() => {
+  const rawBackendSkus = useMemo(() => {
     if (Array.isArray(backendSkusResponse?.data)) return backendSkusResponse.data;
-    if (Array.isArray((backendSkusResponse as any)?.items)) return (backendSkusResponse as any).items;
-    if (Array.isArray(backendSkusResponse)) return backendSkusResponse as any;
+    const withItems = backendSkusResponse as { items?: unknown[] } | undefined;
+    if (Array.isArray(withItems?.items)) return withItems.items;
+    if (Array.isArray(backendSkusResponse)) return backendSkusResponse as unknown[];
     return [];
   }, [backendSkusResponse]);
 
   const totalVariants = isBackendMode
-    ? (backendSkusResponse?.pagination?.total ?? (rawBackendSkus.length || 0))
+    ? (backendSkusResponse?.pagination?.total ?? rawBackendSkus.length)
     : demoVariants.length;
-  const activeVariantsCount = isBackendMode
-    ? ((backendSkusResponse as any)?.counts?.active ?? rawBackendSkus.filter((v: any) => v.status === 'active' || v.status === 'ACTIVE').length)
-    : demoVariants.filter((v) => v.status === 'active' || v.status === 'ACTIVE').length;
-  const totalProducts = isBackendMode
-    ? new Set(rawBackendSkus.map((i: any) => i.productId).filter(Boolean)).size
-    : demoProducts.length;
 
-  const showToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
+  const activeVariantsCount = useMemo(() => {
+    if (isBackendMode) {
+      if (backendSkusResponse?.counts?.active !== undefined) {
+        return backendSkusResponse.counts.active;
+      }
+      return rawBackendSkus.filter((v) => {
+        const status = (v as { status?: string }).status;
+        return status === 'active' || status === 'ACTIVE';
+      }).length;
+    }
+    return demoVariants.filter((v) => v.status === 'active' || v.status === 'ACTIVE').length;
+  }, [isBackendMode, backendSkusResponse, rawBackendSkus, demoVariants]);
+
+  const totalProducts = useMemo(() => {
+    if (!isBackendMode) return demoProducts.length;
+    const productIds = new Set<string>();
+    for (const item of rawBackendSkus) {
+      const pId = (item as { productId?: string }).productId;
+      if (pId) productIds.add(pId);
+    }
+    return productIds.size;
+  }, [isBackendMode, demoProducts.length, rawBackendSkus]);
+
+  const showToast = useCallback((message: string, type: 'success' | 'info' | 'error' = 'success') => {
+    if (pendingToast) dispatch(setProductsPendingToast(null));
     setToast({
       id: Date.now().toString(),
       type,
       title: type === 'success' ? 'Operation Completed' : type === 'error' ? 'Notice' : 'Information',
       message,
     });
-  };
+  }, [dispatch, pendingToast]);
+
+  const handleCloseToast = useCallback(() => {
+    setToast(null);
+    if (pendingToast) {
+      dispatch(setProductsPendingToast(null));
+    }
+  }, [dispatch, pendingToast]);
+
+  const activeToast = toast || pendingToast;
 
   if (currentUser && !canViewCatalogue) {
     return (
-      <AppLayout>
-        <div className="p-12 text-center text-gray-600 bg-white rounded-2xl border border-gray-200 mt-6 max-w-lg mx-auto shadow-xs">
-          <ShieldAlert className="w-12 h-12 text-amber-500 mx-auto mb-3" />
-          <h2 className="text-lg font-semibold text-gray-900">Catalogue Access Restricted</h2>
-          <p className="text-sm text-gray-500 mt-1">
-            Your current role (<span className="font-semibold text-gray-800">{currentUser.role}</span>) does not have permission to view the product catalogue.
-          </p>
-        </div>
-      </AppLayout>
+      <div className="p-12 text-center text-gray-600 bg-white rounded-2xl border border-gray-200 mt-6 max-w-lg mx-auto shadow-xs">
+        <ShieldAlert className="w-12 h-12 text-amber-500 mx-auto mb-3" />
+        <h2 className="text-lg font-semibold text-gray-900">Catalogue Access Restricted</h2>
+        <p className="text-sm text-gray-500 mt-1">
+          Your current role (<span className="font-semibold text-gray-800">{currentUser.role}</span>) does not have permission to view the product catalogue.
+        </p>
+      </div>
     );
   }
 
   return (
-    <AppLayout>
+    <>
       {/* Header with Stats & Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 tracking-tight font-sans">
-            Product Catalogue & Pricing
+            Product Catalogue &amp; Pricing
           </h1>
           <p className="text-xs sm:text-sm text-gray-500 mt-0.5 font-normal">
             Browse mattress products, specifications, retail/wholesale rates and stock levels
@@ -194,28 +229,30 @@ function ProductsPageContent() {
         canManagePricing={canManagePricing}
         onToast={showToast}
         currentUserEmail={currentUser?.email}
-        selectedBranchId={selectedBranchId}
-        onSelectBranch={setSelectedBranchId}
+        selectedBranchId={resolvedBranchId}
+        onSelectBranch={(id) => dispatch(setProductsBranchId(id))}
         onOpenImport={() => setIsImportModalOpen(true)}
       />
 
-      {/* Excel Import Modal */}
-      <ExcelImportModal
-        isOpen={isImportModalOpen}
-        onClose={() => setIsImportModalOpen(false)}
-        onSuccess={(msg, destinationBranchId) => {
-          showToast(msg, 'success');
-          if (destinationBranchId) {
-            setSelectedBranchId(destinationBranchId);
-          }
-        }}
-        initialBranchId={selectedBranchId}
-        branches={branches}
-      />
+      {/* Lazy-Loaded Excel Import Modal */}
+      {isImportModalOpen && (
+        <ExcelImportModal
+          isOpen={isImportModalOpen}
+          onClose={() => setIsImportModalOpen(false)}
+          onSuccess={(msg, destinationBranchId) => {
+            showToast(msg, 'success');
+            if (destinationBranchId) {
+              dispatch(setProductsBranchId(destinationBranchId));
+            }
+          }}
+          initialBranchId={resolvedBranchId}
+          branches={branches}
+        />
+      )}
 
       {/* Toast Notification Container */}
-      <Toast toast={toast} onClose={() => setToast(null)} />
-    </AppLayout>
+      <Toast toast={activeToast} onClose={handleCloseToast} />
+    </>
   );
 }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useEffect, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
 
 export interface PaginationProps {
@@ -24,17 +24,8 @@ export function Pagination({
   itemName = 'items',
   className = '',
 }: PaginationProps) {
-  // Requirement: "agr 10 se zyada items ho to pagination show ho jae"
-  // If total items is less than or equal to 10, do not render pagination controls
-  if (totalItems <= 10) {
-    return null;
-  }
-
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const safePage = Math.min(Math.max(1, currentPage), totalPages);
-
-  const startIndex = (safePage - 1) * pageSize + 1;
-  const endIndex = Math.min(safePage * pageSize, totalItems);
 
   // Calculate visible page buttons (max 5 visible buttons with ellipses)
   const pageNumbers = useMemo(() => {
@@ -52,6 +43,15 @@ export function Pagination({
     }
     return pages;
   }, [safePage, totalPages]);
+
+  // Requirement: "agr 10 se zyada items ho to pagination show ho jae"
+  // If total items is less than or equal to 10, do not render pagination controls
+  if (totalItems <= 10) {
+    return null;
+  }
+
+  const startIndex = (safePage - 1) * pageSize + 1;
+  const endIndex = Math.min(safePage * pageSize, totalItems);
 
   return (
     <div
@@ -187,13 +187,6 @@ export function useClientPagination<T>(
 
   const totalItems = items.length;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-
-  // Auto-reset page if current page exceeds total pages due to filter changes
-  useEffect(() => {
-    if (currentPage > totalPages && totalPages > 0) {
-      setCurrentPage(1);
-    }
-  }, [totalPages, currentPage]);
 
   const safePage = Math.min(Math.max(1, currentPage), totalPages);
   const startIndex = (safePage - 1) * pageSize;

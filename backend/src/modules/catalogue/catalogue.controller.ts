@@ -404,7 +404,10 @@ export class CatalogueController {
         isSuperAdmin ||
         Boolean((req.account?.permissions as any)?.viewCostPrice) ||
         Boolean((req.account?.permissions as any)?.addEditProducts);
-      const data = await CatalogueService.getSkuById(id, canViewCost);
+      const branchId = isSuperAdmin
+        ? (req.query.branchId as string | undefined)
+        : (((req.account as any)?.assignedBranchId || (req.account as any)?.branchId)?.toString() || (req.query.branchId as string | undefined));
+      const data = await CatalogueService.getSkuById(id, canViewCost, branchId);
       sendSuccess(res, data);
     } catch (error) {
       sendError(res, (error as any).message || 'SKU not found.', (error as any).statusCode || 404);

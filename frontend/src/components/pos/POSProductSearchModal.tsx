@@ -24,6 +24,13 @@ import {
   CornerDownLeft,
 } from 'lucide-react';
 import { isPillowCategory } from '@/lib/pos/pillowCategory';
+import {
+  buildDimensionTokens,
+  extractQueryDimensions,
+  parseSearchQuery,
+  prepareSearchDocument,
+  scoreSearchDocument,
+} from '@/utils/searchRanker';
 
 interface POSProductSearchModalProps {
   isOpen: boolean;
@@ -36,7 +43,7 @@ interface POSProductSearchModalProps {
   thicknesses: MattressThickness[];
   variantStockMap: Record<string, number>;
   onAddToCart?: (item: POSCartItem) => void;
-  onSelectProduct?: (product: CatalogueProduct) => void;
+  onSelectProduct?: (product: CatalogueProduct, searchQuery?: string) => void;
   saleType?: SaleType;
 }
 
@@ -66,17 +73,13 @@ export default function POSProductSearchModal({
   // Focus search input when modal opens
   useEffect(() => {
     if (isOpen && !configuringProduct) {
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       }, 50);
+      return () => clearTimeout(timer);
     }
   }, [isOpen, configuringProduct]);
-
-  // Reset highlighted index when filter changes
-  useEffect(() => {
-    setHighlightedIndex(0);
-  }, [searchQuery, selectedCategoryId]);
 
   // Lookup maps and deduplicated unique categories list
   const uniqueCategories = useMemo(() => {
@@ -158,16 +161,42 @@ export default function POSProductSearchModal({
       const categoryName = category?.name || 'Mattress';
       const brandName = brand?.name || 'MoltyFoam';
 
-      // Searchable text token: combine name, sku, category, brand, sizes
-      const variantKeywords = productVariants
-        .map((v) => {
-          const s = sizeMap.get(String(v.sizeId));
-          const t = thicknessMap.get(String(v.thicknessId));
-          return `${v.sku} ${s?.displayLabel || ''} ${t?.displayLabel || ''} ${t?.value || ''}`;
-        })
-        .join(' ');
+      // Index product + all variant posDisplayNames, SKUs, and 3D/2D dimensions cleanly
+      const variantPosNames: string[] = [];
+      const variantSkus: string[] = [];
+      const variantDimensions: string[] = [];
 
-      const searchableText = `${product.name} ${product.posDisplayName || ''} ${categoryName} ${brandName} ${variantKeywords}`.toLowerCase();
+      productVariants.forEach((rawV) => {
+        const v = rawV as ProductVariant & {
+          posDisplayName?: string;
+          sizeLabel?: string;
+          thicknessLabel?: string;
+        };
+        if (v.posDisplayName) variantPosNames.push(v.posDisplayName);
+        if (v.sku) variantSkus.push(v.sku);
+
+        const s = sizeMap.get(String(v.sizeId));
+        const t = thicknessMap.get(String(v.thicknessId));
+        const dims = buildDimensionTokens(
+          s?.displayLabel || v.sizeLabel,
+          t?.displayLabel || v.thicknessLabel,
+          s?.length,
+          s?.width,
+          t?.value
+        );
+        dims.forEach((d) => variantDimensions.push(d));
+      });
+
+      const searchDoc = prepareSearchDocument({
+        posDisplayName: product.posDisplayName || '',
+        productLineName: product.productLineName || '',
+        productName: product.name || '',
+        sku: variantSkus.join(' '),
+        brandName,
+        categoryName,
+        dimensions: variantDimensions,
+        extraTexts: [product.code || '', ...variantPosNames],
+      });
 
       return {
         product,
@@ -176,17 +205,16 @@ export default function POSProductSearchModal({
         totalStock,
         minRetailPrice,
         variantsCount: productVariants.length,
-        searchableText,
+        searchDoc,
       };
     });
   }, [products, variantsByProductId, variantStockMap, categoryMap, brandMap, sizeMap, thicknessMap]);
 
-  // Filter products based on search query and category pill
+  // Filter & rank products based on smart search query and category pill
   const filteredProducts = useMemo(() => {
     let list = productDataList;
 
     if (selectedCategoryId !== 'ALL') {
-      // Allow matching either exact ID or all category IDs that share the same normalized name
       const targetCat = uniqueCategories.find((c) => String(c.id) === selectedCategoryId);
       const targetName = targetCat ? targetCat.name.trim().toLowerCase() : '';
 
@@ -198,15 +226,21 @@ export default function POSProductSearchModal({
       });
     }
 
-    const query = searchQuery.trim().toLowerCase();
-    if (query) {
-      const tokens = query.split(/\s+/).filter(Boolean);
-      list = list.filter((item) => {
-        return tokens.every((token) => item.searchableText.includes(token));
-      });
+    const parsed = parseSearchQuery(searchQuery);
+    if (parsed.tokens.length === 0) {
+      return list;
     }
 
-    return list;
+    const scored: Array<{ item: (typeof productDataList)[number]; score: number }> = [];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const score = scoreSearchDocument(item.searchDoc, parsed);
+      if (score !== null) {
+        scored.push({ item, score });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.item);
   }, [productDataList, selectedCategoryId, searchQuery, uniqueCategories]);
 
   // Scroll active item into view
@@ -241,7 +275,7 @@ export default function POSProductSearchModal({
         const selected = filteredProducts[highlightedIndex];
         if (selected) {
           if (onSelectProduct) {
-            onSelectProduct(selected.product);
+            onSelectProduct(selected.product, searchQuery);
           } else {
             setConfiguringProduct(selected.product);
           }
@@ -254,7 +288,7 @@ export default function POSProductSearchModal({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, configuringProduct, filteredProducts, highlightedIndex, onClose, scrollActiveItemIntoView]);
+  }, [isOpen, configuringProduct, filteredProducts, highlightedIndex, searchQuery, onClose, onSelectProduct, scrollActiveItemIntoView]);
 
   if (!isOpen) return null;
 
@@ -414,7 +448,7 @@ export default function POSProductSearchModal({
                       onClick={(e) => {
                         e.stopPropagation();
                         if (onSelectProduct) {
-                          onSelectProduct(item.product);
+                          onSelectProduct(item.product, searchQuery);
                         } else {
                           setConfiguringProduct(item.product);
                         }
@@ -474,6 +508,7 @@ export default function POSProductSearchModal({
             thicknesses={thicknesses}
             variantStockMap={variantStockMap}
             saleType={saleType}
+            searchQuery={searchQuery}
             onClose={() => setConfiguringProduct(null)}
             onConfirm={(cartItem) => {
               if (onAddToCart) {
@@ -501,6 +536,7 @@ interface NestedItemConfigModalProps {
   thicknesses: MattressThickness[];
   variantStockMap: Record<string, number>;
   saleType: SaleType;
+  searchQuery?: string;
   onClose: () => void;
   onConfirm: (cartItem: POSCartItem) => void;
 }
@@ -514,6 +550,7 @@ function NestedItemConfigModal({
   thicknesses,
   variantStockMap,
   saleType,
+  searchQuery = '',
   onClose,
   onConfirm,
 }: NestedItemConfigModalProps) {
@@ -538,10 +575,19 @@ function NestedItemConfigModal({
     return Array.from(sizeMap.values()).sort((a, b) => b.length * b.width - a.length * a.width);
   }, [activeVariants, sizes, isPillow]);
 
-  // Selected Size State (Default to first available size or standard)
-  const [selectedSizeId, setSelectedSizeId] = useState<string>(
-    availableSizes[0]?.id || ''
-  );
+  // Selected Size State (Auto-select matching 3D/2D dimension from searchQuery when present)
+  const queryDims = useMemo(() => extractQueryDimensions(searchQuery), [searchQuery]);
+  const [selectedSizeId, setSelectedSizeId] = useState<string>(() => {
+    if (queryDims.dim2d) {
+      const matched = availableSizes.find(
+        (s) =>
+          `${s.length}x${s.width}` === queryDims.dim2d ||
+          (s.displayLabel || '').toLowerCase().replace(/\s+/g, '').includes(queryDims.dim2d!)
+      );
+      if (matched) return String(matched.id);
+    }
+    return availableSizes[0]?.id || '';
+  });
 
   // Available thicknesses for selected size
   const availableThicknesses = useMemo(() => {
@@ -560,20 +606,25 @@ function NestedItemConfigModal({
     return Array.from(thickMap.values()).sort((a, b) => a.value - b.value);
   }, [activeVariants, selectedSizeId, thicknesses, isPillow]);
 
-  // Selected Thickness State
-  const [selectedThicknessId, setSelectedThicknessId] = useState<string>(
-    availableThicknesses[0]?.id || ''
-  );
-
-  // Auto-sync thickness if previous selection is not in new size
-  useEffect(() => {
-    if (availableThicknesses.length > 0) {
-      const exists = availableThicknesses.some((t) => String(t.id) === selectedThicknessId);
-      if (!exists) {
-        setSelectedThicknessId(String(availableThicknesses[0].id));
-      }
+  // Selected Thickness State (derived fallback avoids cascading set-state-in-effect)
+  const [selectedThicknessId, setSelectedThicknessId] = useState<string>(() => {
+    if (queryDims.thickness !== null) {
+      const matched = availableThicknesses.find((t) => Number(t.value) === queryDims.thickness);
+      if (matched) return String(matched.id);
     }
-  }, [availableThicknesses, selectedThicknessId]);
+    return availableThicknesses[0]?.id || '';
+  });
+
+  const effectiveThicknessId = useMemo(() => {
+    if (availableThicknesses.some((t) => String(t.id) === selectedThicknessId)) {
+      return selectedThicknessId;
+    }
+    if (queryDims.thickness !== null) {
+      const matched = availableThicknesses.find((t) => Number(t.value) === queryDims.thickness);
+      if (matched) return String(matched.id);
+    }
+    return availableThicknesses[0]?.id ? String(availableThicknesses[0].id) : '';
+  }, [availableThicknesses, selectedThicknessId, queryDims.thickness]);
 
   // Selected active variant
   const selectedVariant = useMemo(() => {
@@ -584,12 +635,12 @@ function NestedItemConfigModal({
       activeVariants.find(
         (v) =>
           String(v.sizeId) === selectedSizeId &&
-          String(v.thicknessId) === selectedThicknessId
+          String(v.thicknessId) === effectiveThicknessId
       ) ||
       activeVariants[0] ||
       null
     );
-  }, [activeVariants, selectedSizeId, selectedThicknessId, isPillow]);
+  }, [activeVariants, selectedSizeId, effectiveThicknessId, isPillow]);
 
   // Quantity State
   const [quantity, setQuantity] = useState<number>(1);
@@ -743,7 +794,7 @@ function NestedItemConfigModal({
               </label>
               <div className="flex flex-wrap gap-2">
                 {availableThicknesses.map((th) => {
-                  const isSelected = String(th.id) === selectedThicknessId;
+                  const isSelected = String(th.id) === effectiveThicknessId;
                   return (
                     <button
                       key={th.id}

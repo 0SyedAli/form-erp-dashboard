@@ -2,11 +2,9 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { useAppSelector, useAppDispatch } from '@/store';
-import { logout } from '@/store/slices/authSlice';
-import { useLogoutMutation } from '@/store/services/authApi';
-import { clearAuthCookies } from '@/utils/authCookies';
+import { performLogout } from '@/utils/performLogout';
 import {
   LayoutDashboard,
   Building2,
@@ -23,7 +21,6 @@ import {
   Boxes,
   ChevronDown,
   History,
-  AlertTriangle,
   LogOut,
   ArrowDownToLine,
   SlidersHorizontal,
@@ -60,21 +57,15 @@ export default function Sidebar({
   onMobileClose,
 }: SidebarProps) {
   const pathname = usePathname();
-  const router = useRouter();
   const dispatch = useAppDispatch();
-  const [logoutApi] = useLogoutMutation();
   const currentUser = useAppSelector((state) => state.auth.currentUser);
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   const handleLogout = async () => {
-    try {
-      await logoutApi().unwrap();
-    } catch {
-      // Ignore network errors on logout
-    }
-    clearAuthCookies();
-    dispatch(logout());
-    router.push('/login');
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
+    await performLogout(dispatch);
   };
 
   // Accordion open states
@@ -352,12 +343,14 @@ export default function Sidebar({
               {isSuperAdmin ? 'Full Business Access' : (currentUser?.designation || 'Active Terminal')}
             </span>
             <button
+              type="button"
+              disabled={isLoggingOut}
               onClick={handleLogout}
-              className="text-slate-400 hover:text-rose-400 flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+              className="text-slate-400 hover:text-rose-400 disabled:opacity-60 flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
               title="Sign Out"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>Logout</span>
+              <span>{isLoggingOut ? 'Signing out...' : 'Logout'}</span>
             </button>
           </div>
         </div>

@@ -3,6 +3,7 @@ import { TypedUseSelectorHook, useDispatch, useSelector } from 'react-redux';
 import authReducer from './slices/authSlice';
 import filterReducer from './slices/filterSlice';
 import invoiceDrawerReducer from './slices/invoiceDrawerSlice';
+import productsUiReducer from './slices/productsUiSlice';
 import { erpApi } from './services/apiSlice';
 import { authApi } from './services/authApi';
 import { catalogueApi } from './services/catalogueApi';
@@ -16,6 +17,7 @@ export const store = configureStore({
     auth: authReducer,
     filters: filterReducer,
     invoiceDrawer: invoiceDrawerReducer,
+    productsUi: productsUiReducer,
     [erpApi.reducerPath]: erpApi.reducer,
     [authApi.reducerPath]: authApi.reducer,
     [catalogueApi.reducerPath]: catalogueApi.reducer,

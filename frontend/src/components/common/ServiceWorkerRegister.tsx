@@ -12,6 +12,14 @@ export default function ServiceWorkerRegister() {
             scope: '/',
           });
 
+          if (navigator.onLine) {
+            navigator.serviceWorker.ready
+              .then((readyReg) => {
+                readyReg.active?.postMessage({ type: 'CACHE_POS_SHELL' });
+              })
+              .catch(() => {});
+          }
+
           // Check for service worker updates periodically
           reg.onupdatefound = () => {
             const installingWorker = reg.installing;

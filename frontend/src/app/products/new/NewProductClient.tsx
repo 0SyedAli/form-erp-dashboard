@@ -1,9 +1,8 @@
 'use client';
 
-import React, { useState, useMemo, useRef, useCallback, useEffect, Suspense } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
-import AppLayout from '@/components/layout/AppLayout';
 import {
   useGetBrandsQuery as useGetDemoBrandsQuery,
   useGetCategoriesQuery as useGetDemoCategoriesQuery,
@@ -19,31 +18,50 @@ import {
   useGetBranchesQuery,
   useCreateProductWithVariantMutation,
   useGetSkuByIdQuery,
-  useUpdateSkuPricesMutation,
   useUpdateSkuMutation,
+  Brand,
+  Category,
+  Size,
+  Thickness,
+  Branch,
+  ProductVariant,
 } from '@/store/services/catalogueApi';
-import { useAppSelector } from '@/store';
+import { useAppSelector, useAppDispatch } from '@/store';
+import { setProductsPendingToast } from '@/store/slices/productsUiSlice';
 import {
   productsRepository,
   variantsRepository,
   priceListsRepository,
 } from '@/lib/demo-db';
 import Toast, { ToastMessage } from '@/components/common/Toast';
+import ProductFormSkeleton from '@/components/products/form/ProductFormSkeleton';
+import ProductPricingSection from '@/components/products/form/ProductPricingSection';
+import ProductPreviewCard from '@/components/products/form/ProductPreviewCard';
+import {
+  DEFAULT_PRODUCT_PRICING,
+  ProductPricingState,
+  extractEntityId,
+  recalcFromListPrice,
+  recalcFromPurchasePct,
+  recalcFromPurchasePrice,
+  recalcFromRetailPct,
+  recalcFromRetailPrice,
+  recalcFromWholesalePct,
+  recalcFromWholesalePrice,
+  recalcFromDistributorPct,
+  recalcFromDistributorPrice,
+} from '@/utils/productPricing';
 import {
   Package,
-  Maximize2,
-  Sliders,
-  DollarSign,
   Info,
   ArrowLeft,
   Save,
   Tag,
   CircleDot,
   Circle,
-  Eye,
+  AlertCircle,
 } from 'lucide-react';
 
-// Helper functions for safe display labels
 const getSizeLabel = (s?: { displayLabel?: string; name?: string; length?: number; width?: number; id?: string } | null): string => {
   if (!s) return '—';
   if (s.displayLabel) return s.displayLabel;
@@ -68,127 +86,131 @@ interface ProductLineOption {
   imageUrl?: string;
 }
 
-function NewProductContent() {
+interface EditingSkuData {
+  id: string;
+  sku: string;
+  branchId?: string;
+  productId?: string;
+  product?: {
+    id?: string;
+    _id?: string;
+    brandId?: unknown;
+    brand?: unknown;
+    categoryId?: unknown;
+    category?: unknown;
+    productLineId?: unknown;
+    productLine?: unknown;
+  };
+  sizeId?: unknown;
+  size?: unknown;
+  thicknessId?: unknown;
+  thickness?: unknown;
+  listPrice?: number;
+  purchasePrice?: number;
+  purchaseDiscountPercent?: number;
+  retailPrice?: number;
+  retailMarkupPercent?: number;
+  wholesalePrice?: number;
+  wholesaleDiscountPercent?: number;
+  distributorPrice?: number;
+  distributorDiscountPercent?: number;
+  stock?: number;
+  minimumStock?: number;
+}
+
+interface ProductFormBodyProps {
+  isEditMode: boolean;
+  isBackendMode: boolean;
+  editSku: string;
+  editBranchId?: string;
+  editingVariant: EditingSkuData | null;
+  brands: Array<Brand | { id: string; name: string; code: string; hasThickness?: boolean }>;
+  categories: Array<Category | { id: string; brandId: string; name: string; code: string }>;
+  productLines: ProductLineOption[];
+  sizes: Array<Size | { id: string; displayLabel?: string; name?: string; length?: number; width?: number }>;
+  thicknesses: Array<Thickness | { id: string; displayLabel?: string; value?: number }>;
+  branches: Branch[];
+  defaultBranchId: string;
+  isSuperAdmin: boolean;
+  hasAssignedBranch: boolean;
+}
+
+function getInitialPricingFromVariant(v: EditingSkuData | null): ProductPricingState {
+  if (!v) return DEFAULT_PRODUCT_PRICING;
+  return {
+    listPrice: v.listPrice ?? DEFAULT_PRODUCT_PRICING.listPrice,
+    purchasePct: v.purchaseDiscountPercent ?? DEFAULT_PRODUCT_PRICING.purchasePct,
+    purchasePrice: v.purchasePrice ?? DEFAULT_PRODUCT_PRICING.purchasePrice,
+    retailPct: v.retailMarkupPercent ?? DEFAULT_PRODUCT_PRICING.retailPct,
+    retailPrice: v.retailPrice ?? DEFAULT_PRODUCT_PRICING.retailPrice,
+    wholesalePct: v.wholesaleDiscountPercent ?? DEFAULT_PRODUCT_PRICING.wholesalePct,
+    wholesalePrice: v.wholesalePrice ?? DEFAULT_PRODUCT_PRICING.wholesalePrice,
+    distributorPct: v.distributorDiscountPercent ?? DEFAULT_PRODUCT_PRICING.distributorPct,
+    distributorPrice: v.distributorPrice ?? DEFAULT_PRODUCT_PRICING.distributorPrice,
+  };
+}
+
+function ProductFormBody({
+  isEditMode,
+  isBackendMode,
+  editSku,
+  editBranchId,
+  editingVariant,
+  brands,
+  categories,
+  productLines,
+  sizes,
+  thicknesses,
+  branches,
+  defaultBranchId,
+  isSuperAdmin,
+  hasAssignedBranch,
+}: ProductFormBodyProps) {
   const router = useRouter();
-  const searchParams = useSearchParams();
-  const editSku = searchParams?.get('edit');
-
-  // Queries - Production MongoDB Backend Primary with Demo DB Fallback
-  const { data: backendBrands } = useGetBackendBrandsQuery();
-  const { data: demoBrands = [] } = useGetDemoBrandsQuery();
-  const brands = useMemo(() => {
-    if (backendBrands && backendBrands.length > 0) return backendBrands;
-    return demoBrands;
-  }, [backendBrands, demoBrands]);
-
-  const { data: backendCategories } = useGetBackendCategoriesQuery();
-  const { data: demoCategories = [] } = useGetDemoCategoriesQuery();
-  const categories = useMemo(() => {
-    if (backendCategories && backendCategories.length > 0) return backendCategories;
-    return demoCategories;
-  }, [backendCategories, demoCategories]);
-
-  const { data: backendProductLines = [] } = useGetBackendProductLinesQuery();
-  const productLines: ProductLineOption[] = useMemo(() => {
-    return (Array.isArray(backendProductLines) ? backendProductLines : (backendProductLines as any)?.data || []).map((pl: any) => ({
-      id: String(pl.id || pl._id || ''),
-      brandId: String(pl.brandId?._id || pl.brandId || ''),
-      categoryId: String(pl.categoryId?._id || pl.categoryId || ''),
-      name: pl.name || '',
-      code: pl.code || '',
-      imageUrl: pl.imageUrl || '',
-    }));
-  }, [backendProductLines]);
-
-  const { data: backendSizes } = useGetBackendSizesQuery();
-  const { data: demoSizes = [] } = useGetDemoSizesQuery();
-  const sizes = useMemo(() => {
-    if (backendSizes && backendSizes.length > 0) return backendSizes;
-    return demoSizes;
-  }, [backendSizes, demoSizes]);
-
-  const { data: backendThicknesses } = useGetBackendThicknessesQuery();
-  const { data: demoThicknesses = [] } = useGetDemoThicknessQuery();
-  const thicknesses = useMemo(() => {
-    if (backendThicknesses && backendThicknesses.length > 0) return backendThicknesses;
-    return demoThicknesses;
-  }, [backendThicknesses, demoThicknesses]);
-
-  const isEditMode = Boolean(editSku);
-  const { data: skuResponse, isLoading: isLoadingSku } = useGetSkuByIdQuery(editSku || '', {
-    skip: !editSku,
-  });
-  const backendSku = skuResponse?.data;
+  const dispatch = useAppDispatch();
 
   const [createProductWithVariant] = useCreateProductWithVariantMutation();
-  const [updateSkuPrices] = useUpdateSkuPricesMutation();
   const [updateSku] = useUpdateSkuMutation();
-
-  // If in edit mode, lookup existing entity (Production backend primary, demo fallback)
-  const editingVariant = useMemo(() => {
-    if (!editSku) return null;
-    if (backendSku) return backendSku;
-    return variantsRepository.getBySku(editSku) || null;
-  }, [editSku, backendSku]);
 
   const editingProduct = useMemo(() => {
     if (!editingVariant) return null;
-    if ((editingVariant as any).product) return (editingVariant as any).product;
-    return productsRepository.getById((editingVariant as any).productId) || null;
-  }, [editingVariant]);
-
-  // Selected Step Overrides
-  const currentUser = useAppSelector((state) => state.auth.currentUser);
-  const { data: branches = [] } = useGetBranchesQuery();
-  const [selectedBranchId, setSelectedBranchId] = useState<string>(
-    currentUser?.assignedBranchId || currentUser?.branchId || ''
-  );
-  const [selectedBrandIdOverride, setSelectedBrandId] = useState<string>('');
-  const [selectedCategoryIdOverride, setSelectedCategoryId] = useState<string>('');
-  const [selectedProductLineIdOverride, setSelectedProductLineId] = useState<string>('');
-  const [selectedSizeIdOverride, setSelectedSizeId] = useState<string>('');
-  const [selectedThicknessIdOverride, setSelectedThicknessId] = useState<string>('');
-
-  // Pricing & Stock State with Bidirectional Calculations
-  const [listPrice, setListPrice] = useState<number>(18000);
-  const [purchasePct, setPurchasePct] = useState<number>(15);
-  const [purchasePrice, setPurchasePrice] = useState<number>(15300);
-  const [retailPct, setRetailPct] = useState<number>(20);
-  const [retailPrice, setRetailPrice] = useState<number>(18360);
-  const [wholesalePct, setWholesalePct] = useState<number>(10);
-  const [wholesalePrice, setWholesalePrice] = useState<number>(16200);
-  const [distributorPct, setDistributorPct] = useState<number>(15);
-  const [distributorPrice, setDistributorPrice] = useState<number>(15300);
-  const [initialStock, setInitialStock] = useState<number | ''>(0);
-  const [minStockQty, setMinStockQty] = useState<number | ''>(5);
-  // Helpers to resolve entity IDs whether populated object or raw ID string
-  const extractIdStr = (val: any): string => {
-    if (!val) return '';
-    if (typeof val === 'object') {
-      return val._id ? String(val._id) : val.id ? String(val.id) : '';
+    if (editingVariant.product) return editingVariant.product;
+    if (!isBackendMode && editingVariant.productId) {
+      return productsRepository.getById(editingVariant.productId) || null;
     }
-    return String(val);
-  };
+    return null;
+  }, [editingVariant, isBackendMode]);
 
-  const editingBrandIdStr = useMemo(() => {
-    return extractIdStr(editingProduct?.brandId || (editingProduct as any)?.brand);
-  }, [editingProduct]);
+  const editingBrandIdStr = extractEntityId(
+    editingProduct?.brandId || (editingProduct as { brand?: unknown } | null)?.brand
+  );
+  const editingCategoryIdStr = extractEntityId(
+    editingProduct?.categoryId || (editingProduct as { category?: unknown } | null)?.category
+  );
+  const editingProductLineIdStr = extractEntityId(
+    editingProduct?.productLineId || (editingProduct as { productLine?: unknown } | null)?.productLine
+  );
+  const editingSizeIdStr = extractEntityId(editingVariant?.sizeId || editingVariant?.size);
+  const editingThicknessIdStr = extractEntityId(editingVariant?.thicknessId || editingVariant?.thickness);
 
-  const editingCategoryIdStr = useMemo(() => {
-    return extractIdStr(editingProduct?.categoryId || (editingProduct as any)?.category);
-  }, [editingProduct]);
+  const [selectedBranchOverride, setSelectedBranchOverride] = useState<string>('');
+  const [selectedBrandIdOverride, setSelectedBrandIdOverride] = useState<string>(() => editingBrandIdStr);
+  const [selectedCategoryIdOverride, setSelectedCategoryIdOverride] = useState<string>(() => editingCategoryIdStr);
+  const [selectedProductLineIdOverride, setSelectedProductLineIdOverride] = useState<string>(() => editingProductLineIdStr);
+  const [selectedSizeIdOverride, setSelectedSizeIdOverride] = useState<string>(() => editingSizeIdStr);
+  const [selectedThicknessIdOverride, setSelectedThicknessIdOverride] = useState<string>(() => editingThicknessIdStr);
 
-  const editingProductLineIdStr = useMemo(() => {
-    return extractIdStr(editingProduct?.productLineId || (editingProduct as any)?.productLine);
-  }, [editingProduct]);
+  const selectedBranchId = selectedBranchOverride || defaultBranchId;
 
-  const editingSizeIdStr = useMemo(() => {
-    return extractIdStr(editingVariant?.sizeId || (editingVariant as any)?.size);
-  }, [editingVariant]);
-
-  const editingThicknessIdStr = useMemo(() => {
-    return extractIdStr(editingVariant?.thicknessId || (editingVariant as any)?.thickness);
-  }, [editingVariant]);
+  const [pricing, setPricing] = useState<ProductPricingState>(() =>
+    getInitialPricingFromVariant(editingVariant)
+  );
+  const [initialStock, setInitialStock] = useState<number | ''>(() =>
+    editingVariant?.stock !== undefined ? editingVariant.stock : 0
+  );
+  const [minStockQty, setMinStockQty] = useState<number | ''>(() =>
+    editingVariant?.minimumStock !== undefined ? editingVariant.minimumStock : 5
+  );
 
   // Derived Brand
   const selectedBrandId = useMemo(() => {
@@ -207,14 +229,21 @@ function NewProductContent() {
 
   // Derived Category
   const selectedCategoryId = useMemo(() => {
-    if (selectedCategoryIdOverride && filteredCategories.some((c) => String(c.id) === String(selectedCategoryIdOverride))) {
+    if (
+      selectedCategoryIdOverride &&
+      filteredCategories.some((c) => String(c.id) === String(selectedCategoryIdOverride))
+    ) {
       return selectedCategoryIdOverride;
     }
-    if (editingCategoryIdStr && filteredCategories.some((c) => String(c.id) === editingCategoryIdStr)) {
+    if (
+      editingCategoryIdStr &&
+      !selectedBrandIdOverride &&
+      filteredCategories.some((c) => String(c.id) === editingCategoryIdStr)
+    ) {
       return editingCategoryIdStr;
     }
     return filteredCategories.length > 0 ? filteredCategories[0].id : '';
-  }, [filteredCategories, selectedCategoryIdOverride, editingCategoryIdStr]);
+  }, [filteredCategories, selectedCategoryIdOverride, editingCategoryIdStr, selectedBrandIdOverride]);
 
   // Product Lines filtered by selected brand & category
   const filteredProductLines = useMemo(() => {
@@ -226,47 +255,86 @@ function NewProductContent() {
 
   // Derived Product Line
   const selectedProductLineId = useMemo(() => {
-    if (selectedProductLineIdOverride && filteredProductLines.some((pl) => String(pl.id) === String(selectedProductLineIdOverride))) {
+    if (
+      selectedProductLineIdOverride &&
+      filteredProductLines.some((pl) => String(pl.id) === String(selectedProductLineIdOverride))
+    ) {
       return selectedProductLineIdOverride;
     }
-    if (editingProductLineIdStr && filteredProductLines.some((pl) => String(pl.id) === editingProductLineIdStr)) {
+    if (
+      editingProductLineIdStr &&
+      !selectedBrandIdOverride &&
+      !selectedCategoryIdOverride &&
+      filteredProductLines.some((pl) => String(pl.id) === editingProductLineIdStr)
+    ) {
       return editingProductLineIdStr;
     }
     return filteredProductLines.length > 0 ? filteredProductLines[0].id : '';
-  }, [filteredProductLines, selectedProductLineIdOverride, editingProductLineIdStr]);
+  }, [
+    filteredProductLines,
+    selectedProductLineIdOverride,
+    editingProductLineIdStr,
+    selectedBrandIdOverride,
+    selectedCategoryIdOverride,
+  ]);
 
   // Derived Size
   const selectedSizeId = useMemo(() => {
     if (selectedSizeIdOverride) return selectedSizeIdOverride;
     if (editingSizeIdStr) return editingSizeIdStr;
     if (sizes.length === 0) return '';
-    const defaultSize = sizes.find((s) => (s.displayLabel || s.name || '').includes('78')) || sizes[0];
+    const defaultSize = sizes.find((s) => ((s as { displayLabel?: string; name?: string }).displayLabel || (s as { name?: string }).name || '').includes('78')) || sizes[0];
     return defaultSize?.id || '';
   }, [sizes, selectedSizeIdOverride, editingSizeIdStr]);
 
-  // Entities
-  const selectedBrand = useMemo(() => brands.find((b) => String(b.id) === String(selectedBrandId)), [brands, selectedBrandId]);
-  const brandRequiresThickness = (selectedBrand as any)?.hasThickness !== false;
+  const selectedBrand = useMemo(
+    () => brands.find((b) => String(b.id) === String(selectedBrandId)),
+    [brands, selectedBrandId]
+  );
+  const brandRequiresThickness = (selectedBrand as { hasThickness?: boolean } | undefined)?.hasThickness !== false;
 
   // Derived Thickness
   const selectedThicknessId = useMemo(() => {
+    if (!brandRequiresThickness) {
+      // Preserve legacy thickness if editing an existing variant without changing brand
+      if (isEditMode && !selectedBrandIdOverride && editingThicknessIdStr) {
+        return editingThicknessIdStr;
+      }
+      return '';
+    }
     if (selectedThicknessIdOverride) return selectedThicknessIdOverride;
-    // When editing an existing variant that already has thickness, preserve it even if brand doesn't require thickness
     if (editingThicknessIdStr) return editingThicknessIdStr;
-    if (!brandRequiresThickness) return '';
     if (thicknesses.length === 0) return '';
     const defaultThick =
       thicknesses.find((t) => t.value === 5 || (t.displayLabel && t.displayLabel.includes('5'))) ||
       thicknesses[0];
     return defaultThick?.id || '';
-  }, [brandRequiresThickness, thicknesses, selectedThicknessIdOverride, editingThicknessIdStr]);
+  }, [
+    brandRequiresThickness,
+    isEditMode,
+    selectedBrandIdOverride,
+    thicknesses,
+    selectedThicknessIdOverride,
+    editingThicknessIdStr,
+  ]);
 
-  const selectedCategory = useMemo(() => categories.find((c) => String(c.id) === String(selectedCategoryId)), [categories, selectedCategoryId]);
-  const selectedProductLine = useMemo(() => productLines.find((pl) => String(pl.id) === String(selectedProductLineId)), [productLines, selectedProductLineId]);
-  const selectedSize = useMemo(() => sizes.find((s) => String(s.id) === String(selectedSizeId)), [sizes, selectedSizeId]);
-  const selectedThickness = useMemo(() => thicknesses.find((t) => String(t.id) === String(selectedThicknessId)), [thicknesses, selectedThicknessId]);
+  const selectedCategory = useMemo(
+    () => categories.find((c) => String(c.id) === String(selectedCategoryId)),
+    [categories, selectedCategoryId]
+  );
+  const selectedProductLine = useMemo(
+    () => productLines.find((pl) => String(pl.id) === String(selectedProductLineId)),
+    [productLines, selectedProductLineId]
+  );
+  const selectedSize = useMemo(
+    () => sizes.find((s) => String(s.id) === String(selectedSizeId)),
+    [sizes, selectedSizeId]
+  );
+  const selectedThickness = useMemo(
+    () => thicknesses.find((t) => String(t.id) === String(selectedThicknessId)),
+    [thicknesses, selectedThicknessId]
+  );
 
-  // Auto Generated Product Name
   const autoProductName = useMemo(() => {
     if (selectedProductLine) return selectedProductLine.name;
     const brandName = selectedBrand?.name || 'Brand';
@@ -274,141 +342,10 @@ function NewProductContent() {
     return `${brandName} - ${catName}`;
   }, [selectedProductLine, selectedBrand, selectedCategory]);
 
-  // Sync state whenever backendSku or editingVariant is retrieved
-  useEffect(() => {
-    if (backendSku) {
-      const bId =
-        (backendSku.product as any)?.brandId?._id ||
-        (backendSku.product as any)?.brandId?.id ||
-        backendSku.product?.brandId ||
-        (backendSku.product as any)?.brand?._id ||
-        (backendSku.product as any)?.brand?.id;
-      const cId =
-        (backendSku.product as any)?.categoryId?._id ||
-        (backendSku.product as any)?.categoryId?.id ||
-        backendSku.product?.categoryId ||
-        (backendSku.product as any)?.category?._id ||
-        (backendSku.product as any)?.category?.id;
-      const plId =
-        (backendSku.product as any)?.productLineId?._id ||
-        (backendSku.product as any)?.productLineId?.id ||
-        backendSku.product?.productLineId ||
-        (backendSku.product as any)?.productLine?._id ||
-        (backendSku.product as any)?.productLine?.id;
-      const sId =
-        (backendSku.size as any)?._id ||
-        (backendSku.size as any)?.id ||
-        backendSku.sizeId;
-      const tId =
-        (backendSku.thickness as any)?._id ||
-        (backendSku.thickness as any)?.id ||
-        backendSku.thicknessId;
-
-      if (bId) setSelectedBrandId(String(bId));
-      if (cId) setSelectedCategoryId(String(cId));
-      if (plId) setSelectedProductLineId(String(plId));
-      if (sId) setSelectedSizeId(String(sId));
-      if (tId) setSelectedThicknessId(String(tId));
-
-      if (backendSku.listPrice !== undefined) setListPrice(backendSku.listPrice);
-      if (backendSku.purchasePrice !== undefined) setPurchasePrice(backendSku.purchasePrice);
-      if (backendSku.purchaseDiscountPercent !== undefined) setPurchasePct(backendSku.purchaseDiscountPercent);
-      if (backendSku.retailPrice !== undefined) setRetailPrice(backendSku.retailPrice);
-      if (backendSku.retailMarkupPercent !== undefined) setRetailPct(backendSku.retailMarkupPercent);
-      if (backendSku.wholesalePrice !== undefined) setWholesalePrice(backendSku.wholesalePrice);
-      if (backendSku.wholesaleDiscountPercent !== undefined) setWholesalePct(backendSku.wholesaleDiscountPercent);
-      if (backendSku.distributorPrice !== undefined) setDistributorPrice(backendSku.distributorPrice);
-      if (backendSku.distributorDiscountPercent !== undefined) setDistributorPct(backendSku.distributorDiscountPercent);
-      if (backendSku.stock !== undefined) setInitialStock(backendSku.stock);
-      if (backendSku.minimumStock !== undefined) setMinStockQty(backendSku.minimumStock);
-    } else if (editingVariant && !backendSku) {
-      const demoProd = productsRepository.getById((editingVariant as any).productId);
-      if (demoProd) {
-        setSelectedBrandId(demoProd.brandId);
-        setSelectedCategoryId(demoProd.categoryId);
-        if (demoProd.productLineId) setSelectedProductLineId(demoProd.productLineId);
-      }
-      if (editingVariant.sizeId) setSelectedSizeId(editingVariant.sizeId);
-      if (editingVariant.thicknessId) setSelectedThicknessId(editingVariant.thicknessId);
-      if (editingVariant.retailPrice) setRetailPrice(editingVariant.retailPrice);
-      if (editingVariant.wholesalePrice) setWholesalePrice(editingVariant.wholesalePrice);
-    }
-  }, [backendSku, editingVariant]);
-
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-
-  // Bidirectional Pricing Handlers
-  const handleListPriceChange = (value: number) => {
-    const lp = Math.max(0, value);
-    setListPrice(lp);
-    // Recalculate purchase price from discount %
-    const newPurPrice = Math.round(lp * (1 - purchasePct / 100));
-    setPurchasePrice(newPurPrice);
-    // Recalculate retail price (markup on purchase price)
-    setRetailPrice(Math.round(newPurPrice * (1 + retailPct / 100)));
-    // Recalculate wholesale price (discount from list price)
-    setWholesalePrice(Math.round(lp * (1 - wholesalePct / 100)));
-    // Recalculate distributor price
-    setDistributorPrice(Math.round(lp * (1 - distributorPct / 100)));
-  };
-
-  const handlePurchasePctChange = (pct: number) => {
-    setPurchasePct(pct);
-    const newPurPrice = Math.round(listPrice * (1 - pct / 100));
-    setPurchasePrice(newPurPrice);
-    setRetailPrice(Math.round(newPurPrice * (1 + retailPct / 100)));
-  };
-
-  const handlePurchasePriceChange = (val: number) => {
-    const pp = Math.max(0, val);
-    setPurchasePrice(pp);
-    if (listPrice > 0) {
-      setPurchasePct(Math.round(((listPrice - pp) / listPrice) * 100));
-    }
-    setRetailPrice(Math.round(pp * (1 + retailPct / 100)));
-  };
-
-  const handleRetailPctChange = (pct: number) => {
-    setRetailPct(pct);
-    setRetailPrice(Math.round(purchasePrice * (1 + pct / 100)));
-  };
-
-  const handleRetailPriceChange = (val: number) => {
-    const rp = Math.max(0, val);
-    setRetailPrice(rp);
-    if (purchasePrice > 0) {
-      setRetailPct(Math.round(((rp - purchasePrice) / purchasePrice) * 100));
-    }
-  };
-
-  const handleWholesalePctChange = (pct: number) => {
-    setWholesalePct(pct);
-    setWholesalePrice(Math.round(listPrice * (1 - pct / 100)));
-  };
-
-  const handleWholesalePriceChange = (val: number) => {
-    const wp = Math.max(0, val);
-    setWholesalePrice(wp);
-    if (listPrice > 0) {
-      setWholesalePct(Math.round(((listPrice - wp) / listPrice) * 100));
-    }
-  };
-
-  const handleDistributorPctChange = (pct: number) => {
-    setDistributorPct(pct);
-    setDistributorPrice(Math.round(listPrice * (1 - pct / 100)));
-  };
-
-  const handleDistributorPriceChange = (val: number) => {
-    const dp = Math.max(0, val);
-    setDistributorPrice(dp);
-    if (listPrice > 0) {
-      setDistributorPct(Math.round(((listPrice - dp) / listPrice) * 100));
-    }
-  };
-
   const toastCounter = useRef(0);
+
   const showToast = useCallback((type: 'success' | 'error' | 'info', title: string, message?: string) => {
     toastCounter.current += 1;
     setToast({
@@ -419,9 +356,49 @@ function NewProductContent() {
     });
   }, []);
 
-  // Form Submission
+  // Memoized Bidirectional Pricing Handlers
+  const handleListPriceChange = useCallback((v: number) => setPricing((p) => recalcFromListPrice(p, v)), []);
+  const handlePurchasePctChange = useCallback((v: number) => setPricing((p) => recalcFromPurchasePct(p, v)), []);
+  const handlePurchasePriceChange = useCallback((v: number) => setPricing((p) => recalcFromPurchasePrice(p, v)), []);
+  const handleRetailPctChange = useCallback((v: number) => setPricing((p) => recalcFromRetailPct(p, v)), []);
+  const handleRetailPriceChange = useCallback((v: number) => setPricing((p) => recalcFromRetailPrice(p, v)), []);
+  const handleWholesalePctChange = useCallback((v: number) => setPricing((p) => recalcFromWholesalePct(p, v)), []);
+  const handleWholesalePriceChange = useCallback((v: number) => setPricing((p) => recalcFromWholesalePrice(p, v)), []);
+  const handleDistributorPctChange = useCallback((v: number) => setPricing((p) => recalcFromDistributorPct(p, v)), []);
+  const handleDistributorPriceChange = useCallback((v: number) => setPricing((p) => recalcFromDistributorPrice(p, v)), []);
+
+  const handleBrandChange = (newBrandId: string) => {
+    setSelectedBrandIdOverride(newBrandId);
+    setSelectedCategoryIdOverride('');
+    setSelectedProductLineIdOverride('');
+    const nextBrand = brands.find((b) => String(b.id) === String(newBrandId));
+    if ((nextBrand as { hasThickness?: boolean } | undefined)?.hasThickness === false) {
+      setSelectedThicknessIdOverride('');
+    }
+  };
+
+  const handleCategoryChange = (newCategoryId: string) => {
+    setSelectedCategoryIdOverride(newCategoryId);
+    setSelectedProductLineIdOverride('');
+  };
+
+  const redirectToProductsWithToast = (title: string, message: string) => {
+    dispatch(
+      setProductsPendingToast({
+        id: `prod-toast-${Date.now()}`,
+        type: 'success',
+        title,
+        message,
+      })
+    );
+    router.push('/products');
+  };
+
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    const safeStock = Number(initialStock) || 0;
+    const safeMinStock = Number(minStockQty) || 0;
 
     // 1. EDIT MODE WORKFLOW
     if (isEditMode) {
@@ -429,25 +406,26 @@ function NewProductContent() {
       try {
         let isBackendSaved = false;
         try {
-          const skuIdToUpdate = backendSku?.id || (backendSku as any)?._id || editSku;
+          const skuIdToUpdate = editingVariant?.id || editSku;
           const backendRes = await updateSku({
             id: skuIdToUpdate,
             brandId: selectedBrandId,
             categoryId: selectedCategoryId,
             productLineId: selectedProductLineId || undefined,
             sizeId: selectedSizeId,
-            thicknessId: selectedThicknessId || undefined,
-            listPrice,
-            purchasePercent: purchasePct,
-            purchasePrice,
-            retailPercent: retailPct,
-            retailPrice,
-            wholesalePercent: wholesalePct,
-            wholesalePrice,
-            distributorPercent: distributorPct,
-            distributorPrice,
-            stock: Number(initialStock) || 0,
-            minimumStock: Number(minStockQty) || 0,
+            thicknessId: brandRequiresThickness ? (selectedThicknessId || undefined) : undefined,
+            branchId: editBranchId || editingVariant?.branchId || undefined,
+            listPrice: pricing.listPrice,
+            purchasePercent: pricing.purchasePct,
+            purchasePrice: pricing.purchasePrice,
+            retailPercent: pricing.retailPct,
+            retailPrice: pricing.retailPrice,
+            wholesalePercent: pricing.wholesalePct,
+            wholesalePrice: pricing.wholesalePrice,
+            distributorPercent: pricing.distributorPct,
+            distributorPrice: pricing.distributorPrice,
+            stock: safeStock,
+            minimumStock: safeMinStock,
             reason: 'Product catalogue edit',
           }).unwrap();
 
@@ -471,70 +449,38 @@ function NewProductContent() {
         }
 
         if (isBackendSaved) {
-          // Best effort sync demo-db cache without throwing
-          try {
-            if (editSku) {
-              const demoVar = variantsRepository.getBySku(editSku);
-              if (demoVar) {
-                variantsRepository.update(demoVar.id, {
-                  retailPrice,
-                  wholesalePrice,
-                  sizeId: selectedSizeId,
-                  thicknessId: selectedThicknessId,
-                } as any);
-                if ((demoVar as any).productId) {
-                  productsRepository.update((demoVar as any).productId, {
-                    brandId: selectedBrandId,
-                    categoryId: selectedCategoryId,
-                    name: autoProductName,
-                  });
-                }
-              }
-            }
-          } catch {
-            // Ignore demo repository cache sync
-          }
-
-          showToast(
-            'success',
+          redirectToProductsWithToast(
             'Product Updated Successfully',
-            `Product details, specifications, prices, and stock have been updated.`
+            'Product details, specifications, prices, and stock have been updated.'
           );
-          setTimeout(() => {
-            router.push('/products');
-          }, 1000);
           return;
         }
 
-        // Offline demo-db fallback
-        if (editingVariant && !isBackendSaved) {
+        // Offline / demo fallback
+        if (!isBackendMode && editingVariant) {
           try {
             variantsRepository.update(editingVariant.id, {
-              retailPrice,
-              wholesalePrice,
+              retailPrice: pricing.retailPrice,
+              wholesalePrice: pricing.wholesalePrice,
               sizeId: selectedSizeId,
               thicknessId: selectedThicknessId,
-            } as any);
-            if ((editingVariant as any).productId) {
-              productsRepository.update((editingVariant as any).productId, {
+            } as Partial<ProductVariant>);
+            if (editingVariant.productId) {
+              productsRepository.update(editingVariant.productId, {
                 brandId: selectedBrandId,
                 categoryId: selectedCategoryId,
                 name: autoProductName,
               });
             }
           } catch {
-            // Ignore
+            // Ignore demo-db sync failure
           }
         }
 
-        showToast(
-          'success',
+        redirectToProductsWithToast(
           'Product Updated Successfully',
-          `Product details, specifications, prices, and stock have been updated.`
+          'Product details, specifications, prices, and stock have been updated.'
         );
-        setTimeout(() => {
-          router.push('/products');
-        }, 1000);
       } catch (err: unknown) {
         const error = err as Error;
         showToast('error', 'Update Failed', error.message || 'Could not update product.');
@@ -550,14 +496,20 @@ function NewProductContent() {
       return;
     }
     if (!selectedBrandId || !selectedCategoryId || !selectedSizeId || (brandRequiresThickness && !selectedThicknessId)) {
-      showToast('error', 'Missing Information', brandRequiresThickness ? 'Please select brand, category, size and thickness.' : 'Please select brand, category and size.');
+      showToast(
+        'error',
+        'Missing Information',
+        brandRequiresThickness
+          ? 'Please select brand, category, size and thickness.'
+          : 'Please select brand, category and size.'
+      );
       return;
     }
-    if (!listPrice || listPrice <= 0) {
+    if (!pricing.listPrice || pricing.listPrice <= 0) {
       showToast('error', 'Invalid Price', 'List Price must be greater than zero.');
       return;
     }
-    if (!retailPrice || retailPrice <= 0) {
+    if (!pricing.retailPrice || pricing.retailPrice <= 0) {
       showToast('error', 'Invalid Price', 'Retail Price must be greater than zero.');
       return;
     }
@@ -567,7 +519,6 @@ function NewProductContent() {
       let createdVariantSku = '';
       let isBackendSaved = false;
 
-      // 1. Attempt production backend creation first if connected
       try {
         const backendRes = await createProductWithVariant({
           brandId: selectedBrandId,
@@ -577,17 +528,17 @@ function NewProductContent() {
           thicknessId: brandRequiresThickness ? selectedThicknessId : undefined,
           destinationBranchId: selectedBranchId || undefined,
           targetBranchId: selectedBranchId || undefined,
-          listPrice,
-          purchasePercent: purchasePct,
-          purchasePrice,
-          retailPercent: retailPct,
-          retailPrice,
-          wholesalePercent: wholesalePct,
-          wholesalePrice,
-          distributorPercent: distributorPct,
-          distributorPrice,
-          stock: Number(initialStock) || 0,
-          minimumStock: Number(minStockQty) || 0,
+          listPrice: pricing.listPrice,
+          purchasePercent: pricing.purchasePct,
+          purchasePrice: pricing.purchasePrice,
+          retailPercent: pricing.retailPct,
+          retailPrice: pricing.retailPrice,
+          wholesalePercent: pricing.wholesalePct,
+          wholesalePrice: pricing.wholesalePrice,
+          distributorPercent: pricing.distributorPct,
+          distributorPrice: pricing.distributorPrice,
+          stock: safeStock,
+          minimumStock: safeMinStock,
         }).unwrap();
 
         if (backendRes?.success && backendRes.data?.variant) {
@@ -599,7 +550,6 @@ function NewProductContent() {
           status?: number | string;
           data?: { error?: { message?: string }; message?: string };
         };
-        // If HTTP error response returned from backend (e.g. 409 conflict or 400 validation)
         if (errObj?.status && errObj.status !== 'FETCH_ERROR') {
           const errDetail =
             errObj.data?.error?.message ||
@@ -609,31 +559,17 @@ function NewProductContent() {
           setIsSubmitting(false);
           return;
         }
-        // If FETCH_ERROR (e.g. backend server not running / offline in demo test), proceed with demo fallback
       }
 
-      // If saved in production backend, notify and return immediately
       if (isBackendSaved) {
-        try {
-          const demoVar = variantsRepository.getBySku(createdVariantSku);
-          if (demoVar) {
-            variantsRepository.update(demoVar.id, { retailPrice, wholesalePrice });
-          }
-        } catch {
-          // Ignore local demo-db cache errors
-        }
-
-        const toastTitle = 'Product Saved Successfully';
-        const toastMsg = `${autoProductName} (${createdVariantSku}) saved to catalogue with ${initialStock} opening stock.`;
-
-        showToast('success', toastTitle, toastMsg);
-        setTimeout(() => {
-          router.push('/products');
-        }, 1000);
+        redirectToProductsWithToast(
+          'Product Saved Successfully',
+          `${autoProductName} (${createdVariantSku}) saved to catalogue with ${safeStock} opening stock.`
+        );
         return;
       }
 
-      // 2. Sync to demo-db for local client demo persistence
+      // Demo-mode persistence fallback
       let product = productsRepository.getAll().find(
         (p) => p.brandId === selectedBrandId && p.categoryId === selectedCategoryId
       );
@@ -651,18 +587,19 @@ function NewProductContent() {
         });
       }
 
-      // 3. Generate clean SKU (e.g., MF-UL-78X78-5)
       const brandCode = (selectedBrand?.code || 'MF').toUpperCase();
       const catPart = (selectedCategory?.name || 'UL').replace(/[^A-Za-z0-9]/g, '').substring(0, 2).toUpperCase();
-      const sizeClean = selectedSize
-        ? (selectedSize.length && selectedSize.width
-          ? `${selectedSize.length}X${selectedSize.width}`
-          : (selectedSize.displayLabel || selectedSize.name || '78x78').split('(')[0].replace(/[^0-9xX]/g, '').toUpperCase())
+      const sizeWithDims = selectedSize as { length?: number; width?: number; displayLabel?: string; name?: string } | undefined;
+      const sizeClean = sizeWithDims
+        ? (sizeWithDims.length && sizeWithDims.width
+          ? `${sizeWithDims.length}X${sizeWithDims.width}`
+          : (sizeWithDims.displayLabel || sizeWithDims.name || '78x78').split('(')[0].replace(/[^0-9xX]/g, '').toUpperCase())
         : '78X78';
-      const thickClean = brandRequiresThickness ? (selectedThickness?.value?.toString() || selectedThickness?.displayLabel || '5').replace(/[^0-9]/g, '') : '';
+      const thickClean = brandRequiresThickness
+        ? (selectedThickness?.value?.toString() || selectedThickness?.displayLabel || '5').replace(/[^0-9]/g, '')
+        : '';
       const baseSku = createdVariantSku || (thickClean ? `${brandCode}-${catPart}-${sizeClean}-${thickClean}` : `${brandCode}-${catPart}-${sizeClean}`);
 
-      // Check if variant already exists
       let existingVariant = variantsRepository.getBySku(baseSku);
       if (!existingVariant) {
         const found = variantsRepository.getAll().find(
@@ -674,10 +611,9 @@ function NewProductContent() {
       let variantId = existingVariant?.id;
 
       if (existingVariant) {
-        // Update price
         variantsRepository.update(existingVariant.id, {
-          retailPrice,
-          wholesalePrice,
+          retailPrice: pricing.retailPrice,
+          wholesalePrice: pricing.wholesalePrice,
         });
       } else {
         const createdVariant = variantsRepository.create({
@@ -685,38 +621,36 @@ function NewProductContent() {
           sizeId: selectedSizeId,
           thicknessId: selectedThicknessId,
           sku: baseSku,
-          retailPrice,
-          wholesalePrice,
+          retailPrice: pricing.retailPrice,
+          wholesalePrice: pricing.wholesalePrice,
           status: 'ACTIVE',
         });
         variantId = createdVariant.id;
       }
 
-      // 4. Set Price Lists
       if (variantId) {
-        priceListsRepository.setPrice('WALK_IN', variantId, retailPrice);
-        priceListsRepository.setPrice('WHOLESALE', variantId, wholesalePrice);
-        // Distributor price standard 5% below wholesale or 5% above purchase
-        const distributorPrice = Math.round(wholesalePrice * 0.95);
-        priceListsRepository.setPrice('DISTRIBUTOR', variantId, distributorPrice);
+        priceListsRepository.setPrice('WALK_IN', variantId, pricing.retailPrice);
+        priceListsRepository.setPrice('WHOLESALE', variantId, pricing.wholesalePrice);
+        priceListsRepository.setPrice('DISTRIBUTOR', variantId, pricing.distributorPrice);
       }
 
-      const toastTitle = 'Product Saved Successfully';
-      const toastMsg = `${autoProductName} (${baseSku}) saved to catalogue with ${initialStock} opening stock.`;
-
-      showToast('success', toastTitle, toastMsg);
-      setTimeout(() => {
-        router.push('/products');
-      }, 1000);
+      redirectToProductsWithToast(
+        'Product Saved Successfully',
+        `${autoProductName} (${baseSku}) saved to catalogue with ${safeStock} opening stock.`
+      );
     } catch (err: unknown) {
-      showToast('error', editingVariant ? 'Error Updating Product' : 'Error Saving Product', (err as Error)?.message || 'Could not save product.');
+      showToast(
+        'error',
+        editingVariant ? 'Error Updating Product' : 'Error Saving Product',
+        (err as Error)?.message || 'Could not save product.'
+      );
     } finally {
       setIsSubmitting(false);
     }
   };
 
   return (
-    <AppLayout>
+    <>
       {/* Top Breadcrumb & Title */}
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
@@ -724,6 +658,7 @@ function NewProductContent() {
             href="/products"
             className="p-2 bg-white hover:bg-gray-100 border border-gray-200 rounded-xl text-gray-600 transition-colors cursor-pointer"
             title="Back to Products"
+            aria-label="Back to Products"
           >
             <ArrowLeft className="w-4 h-4" />
           </Link>
@@ -740,46 +675,51 @@ function NewProductContent() {
         </div>
       </div>
 
-      {/* Two Column Layout matching User Screenshots */}
+      {/* Two Column Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start font-sans">
-        {/* Left Column: Product Details Form (Screenshot 1) */}
+        {/* Left Column: Product Details Form */}
         <div className="lg:col-span-7 bg-white rounded-2xl border border-gray-200/80 p-6 shadow-2xs space-y-6">
-          {/* Card Header */}
           <div className="flex items-center gap-2.5 pb-3 border-b border-gray-100">
             <span className="p-1.5 bg-blue-50 text-brand-blue rounded-lg">
               <Package className="w-5 h-5" />
             </span>
-            <h2 className="text-base font-bold text-gray-900 tracking-tight">
+            <h2 id="product-form-heading" className="text-base font-bold text-gray-900 tracking-tight">
               Product Details
             </h2>
           </div>
 
-          <form onSubmit={handleSaveProduct} className="space-y-6">
+          <form onSubmit={handleSaveProduct} aria-labelledby="product-form-heading" className="space-y-6">
             {isEditMode && (
               <div className="p-3.5 bg-blue-50/90 border border-blue-200 rounded-xl flex items-center justify-between text-xs text-blue-900 font-medium">
                 <div className="flex items-center gap-2">
                   <Tag className="w-4 h-4 text-brand-blue shrink-0" />
-                  <span>Editing Product SKU: <strong className="font-mono">{editSku}</strong></span>
+                  <span>Editing Product SKU: <strong className="font-mono">{editingVariant?.sku || editSku}</strong></span>
                 </div>
                 <span className="px-2.5 py-0.5 bg-blue-100 text-brand-blue rounded-full font-bold text-[10px] uppercase">
                   Edit Mode
                 </span>
               </div>
             )}
+
             {/* Target Branch Assignment */}
             {branches && branches.length > 0 && !isEditMode && (
               <div className="space-y-2 pb-1 border-b border-gray-100">
                 <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold text-gray-900">Destination Branch</span>
+                  <label htmlFor="product-destination-branch" className="text-sm font-bold text-gray-900">
+                    Destination Branch
+                  </label>
                   <span className="text-xs text-gray-400 font-normal">
                     (Branch catalogue and initial opening stock location)
                   </span>
                 </div>
                 <div>
                   <select
+                    id="product-destination-branch"
+                    name="destinationBranchId"
                     value={selectedBranchId}
-                    onChange={(e) => setSelectedBranchId(e.target.value)}
-                    disabled={currentUser?.role !== 'SUPER_ADMIN' && !!(currentUser?.assignedBranchId || (currentUser as any)?.branchId)}
+                    onChange={(e) => setSelectedBranchOverride(e.target.value)}
+                    disabled={!isSuperAdmin && hasAssignedBranch}
+                    required
                     className="w-full px-3.5 py-2.5 bg-blue-50/50 border border-blue-200 rounded-xl text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue cursor-pointer disabled:bg-gray-100 disabled:cursor-not-allowed"
                   >
                     <option value="">-- Select Destination Branch (Required) * --</option>
@@ -796,19 +736,19 @@ function NewProductContent() {
             {/* Step 1: Brand */}
             <div className="space-y-2">
               <div className="flex items-center gap-2.5">
-                {/* <span className="w-6 h-6 rounded-full bg-brand-blue text-white text-xs font-bold flex items-center justify-center shrink-0">
-                  1
-                </span> */}
                 <span className="text-sm font-bold text-gray-900">Brand</span>
               </div>
-              <div className="">
-                <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+              <div>
+                <label htmlFor="product-brand" className="block text-xs font-semibold text-gray-600 mb-1.5">
                   Select Brand <span className="text-red-500">*</span>
                 </label>
                 <div className="relative">
                   <select
+                    id="product-brand"
+                    name="brandId"
+                    required
                     value={selectedBrandId}
-                    onChange={(e) => setSelectedBrandId(e.target.value)}
+                    onChange={(e) => handleBrandChange(e.target.value)}
                     className="w-full px-3.5 py-2.5 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue cursor-pointer appearance-none pr-10"
                   >
                     {brands.map((brand) => (
@@ -826,25 +766,23 @@ function NewProductContent() {
 
             {/* Step 2: Category */}
             <div className="space-y-2">
-              <div className="flex items-center gap-2.5">
-                {/* <span className="w-6 h-6 rounded-full bg-brand-blue text-white text-xs font-bold flex items-center justify-center shrink-0">
-                  2
-                </span> */}
-                <div className="flex items-baseline gap-2">
-                  <span className="text-sm font-bold text-gray-900">Category</span>
-                  <span className="text-xs text-gray-400 font-normal">
-                    (Based on selected brand)
-                  </span>
-                </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-sm font-bold text-gray-900">Category</span>
+                <span className="text-xs text-gray-400 font-normal">
+                  (Based on selected brand)
+                </span>
               </div>
-              <div className="">
-                <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+              <div>
+                <label htmlFor="product-category" className="block text-xs font-semibold text-gray-600 mb-1.5">
                   Select Category <span className="text-red-500">*</span>
                 </label>
                 <div className="relative">
                   <select
+                    id="product-category"
+                    name="categoryId"
+                    required
                     value={selectedCategoryId}
-                    onChange={(e) => setSelectedCategoryId(e.target.value)}
+                    onChange={(e) => handleCategoryChange(e.target.value)}
                     className="w-full px-3.5 py-2.5 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue cursor-pointer appearance-none pr-10"
                   >
                     {filteredCategories.length > 0 ? (
@@ -864,24 +802,24 @@ function NewProductContent() {
               </div>
             </div>
 
-            {/* Step 2.5: Product Line (Sub-Category) */}
+            {/* Step 2.5: Product Line */}
             <div className="space-y-2">
-              <div className="flex items-center gap-2.5">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-sm font-bold text-gray-900">Product Line</span>
-                  <span className="text-xs text-gray-400 font-normal">
-                    (Sub-category / Model e.g. Crest, Bravo, Molty)
-                  </span>
-                </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-sm font-bold text-gray-900">Product Line</span>
+                <span className="text-xs text-gray-400 font-normal">
+                  (Sub-category / Model e.g. Crest, Bravo, Molty)
+                </span>
               </div>
-              <div className="">
-                <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+              <div>
+                <label htmlFor="product-line" className="block text-xs font-semibold text-gray-600 mb-1.5">
                   Select Product Line <span className="text-red-500">*</span>
                 </label>
                 <div className="relative">
                   <select
+                    id="product-line"
+                    name="productLineId"
                     value={selectedProductLineId}
-                    onChange={(e) => setSelectedProductLineId(e.target.value)}
+                    onChange={(e) => setSelectedProductLineIdOverride(e.target.value)}
                     className="w-full px-3.5 py-2.5 bg-white border border-gray-200 rounded-xl text-sm font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue cursor-pointer appearance-none pr-10"
                   >
                     {filteredProductLines.length > 0 ? (
@@ -910,34 +848,32 @@ function NewProductContent() {
               </div>
             </div>
 
-            {/* Step 3: Size (Radio Pill Cards) */}
-            <div className="space-y-2">
-              <div className="flex items-center gap-2.5">
-                {/* <span className="w-6 h-6 rounded-full bg-brand-blue text-white text-xs font-bold flex items-center justify-center shrink-0">
-                  3
-                </span> */}
-                <div className="flex items-baseline gap-2">
-                  <span className="text-sm font-bold text-gray-900">Size</span>
-                  <span className="text-xs text-gray-400 font-normal">
-                    (Based on selected category)
-                  </span>
-                </div>
-              </div>
-              <div className="">
-                <label className="block text-xs font-semibold text-gray-600 mb-2">
+            {/* Step 3: Size */}
+            <fieldset className="space-y-2">
+              <legend className="flex items-baseline gap-2 text-sm font-bold text-gray-900">
+                <span>Size</span>
+                <span className="text-xs text-gray-400 font-normal">
+                  (Based on selected category)
+                </span>
+              </legend>
+              <div>
+                <span className="block text-xs font-semibold text-gray-600 mb-2">
                   Select Size <span className="text-red-500">*</span>
-                </label>
+                </span>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {sizes.map((s) => {
                     const isSelected = selectedSizeId === s.id;
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={s.id}
-                        onClick={() => setSelectedSizeId(s.id)}
-                        className={`flex items-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold cursor-pointer transition-all ${isSelected
-                          ? 'bg-blue-50/70 border-brand-blue text-blue-900 ring-1 ring-blue-500/30'
-                          : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
-                          }`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedSizeIdOverride(s.id)}
+                        className={`flex items-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold cursor-pointer transition-all text-left ${
+                          isSelected
+                            ? 'bg-blue-50/70 border-brand-blue text-blue-900 ring-1 ring-blue-500/30'
+                            : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
+                        }`}
                       >
                         {isSelected ? (
                           <CircleDot className="w-4 h-4 text-brand-blue shrink-0" />
@@ -945,39 +881,40 @@ function NewProductContent() {
                           <Circle className="w-4 h-4 text-gray-300 shrink-0" />
                         )}
                         <span>{getSizeLabel(s)}</span>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
               </div>
-            </div>
+            </fieldset>
 
-            {/* Step 4: Thickness (Radio Pill Cards) */}
+            {/* Step 4: Thickness */}
             {brandRequiresThickness ? (
-              <div className="space-y-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-sm font-bold text-gray-900">Thickness</span>
-                    <span className="text-xs text-gray-400 font-normal">
-                      (Based on selected size)
-                    </span>
-                  </div>
-                </div>
-                <div className="">
-                  <label className="block text-xs font-semibold text-gray-600 mb-2">
+              <fieldset className="space-y-2">
+                <legend className="flex items-baseline gap-2 text-sm font-bold text-gray-900">
+                  <span>Thickness</span>
+                  <span className="text-xs text-gray-400 font-normal">
+                    (Based on selected size)
+                  </span>
+                </legend>
+                <div>
+                  <span className="block text-xs font-semibold text-gray-600 mb-2">
                     Select Thickness <span className="text-red-500">*</span>
-                  </label>
+                  </span>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     {thicknesses.map((t) => {
                       const isSelected = selectedThicknessId === t.id;
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={t.id}
-                          onClick={() => setSelectedThicknessId(t.id)}
-                          className={`flex items-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold cursor-pointer transition-all ${isSelected
-                            ? 'bg-blue-50/70 border-brand-blue text-blue-900 ring-1 ring-blue-500/30'
-                            : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
-                            }`}
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedThicknessIdOverride(t.id)}
+                          className={`flex items-center gap-2.5 px-4 py-3 rounded-xl border text-sm font-semibold cursor-pointer transition-all text-left ${
+                            isSelected
+                              ? 'bg-blue-50/70 border-brand-blue text-blue-900 ring-1 ring-blue-500/30'
+                              : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
+                          }`}
                         >
                           {isSelected ? (
                             <CircleDot className="w-4 h-4 text-brand-blue shrink-0" />
@@ -985,12 +922,12 @@ function NewProductContent() {
                             <Circle className="w-4 h-4 text-gray-300 shrink-0" />
                           )}
                           <span>{getThicknessLabel(t)}</span>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
                 </div>
-              </div>
+              </fieldset>
             ) : (
               <div className="p-3.5 bg-slate-50 border border-dashed border-slate-200 rounded-xl flex items-center justify-between text-xs text-slate-500">
                 <span className="font-semibold text-slate-700">Thickness Specification</span>
@@ -1000,18 +937,19 @@ function NewProductContent() {
               </div>
             )}
 
-            {/* Auto Product Name Banner & Readonly Input */}
-            <div className=" space-y-3">
+            {/* Auto Product Name */}
+            <div className="space-y-3">
               <div className="p-3 bg-blue-50/80 border border-blue-200/80 rounded-xl flex items-center gap-2.5 text-xs text-blue-900 font-medium">
                 <Info className="w-4 h-4 text-brand-blue shrink-0" />
                 <span>Product Name will be set automatically based on Brand and Category.</span>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-gray-600 mb-1.5">
+                <label htmlFor="auto-product-name" className="block text-xs font-semibold text-gray-600 mb-1.5">
                   Product Name
                 </label>
                 <input
+                  id="auto-product-name"
                   type="text"
                   readOnly
                   value={autoProductName}
@@ -1020,239 +958,23 @@ function NewProductContent() {
               </div>
             </div>
 
-            {/* Pricing Section */}
-            <div className="pt-4 border-t border-gray-100 space-y-4">
-              <h3 className="text-sm font-bold text-gray-900 tracking-tight">
-                Pricing
-              </h3>
-
-              {/* Row 1: List Price, Purchase % OR Purchase Price */}
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-4">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    List Price <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                    <span className="px-3 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-r border-gray-200 flex items-center">
-                      Rs
-                    </span>
-                    <input
-                      type="number"
-                      min="0"
-                      value={listPrice}
-                      onChange={(e) => handleListPriceChange(Number(e.target.value))}
-                      className="w-full px-3 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="sm:col-span-3">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Purchase %
-                  </label>
-                  <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                    <input
-                      type="number"
-                      min="0"
-                      max="100"
-                      value={purchasePct}
-                      onChange={(e) => handlePurchasePctChange(Number(e.target.value))}
-                      className="w-full px-3 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                    />
-                    <span className="px-3 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-l border-gray-200 flex items-center">
-                      %
-                    </span>
-                  </div>
-                </div>
-
-                <div className="sm:col-span-1 flex items-center justify-center pb-2 text-[11px] font-bold text-gray-400">
-                  <span className="px-1.5 py-0.5 bg-gray-100 rounded text-gray-500">OR</span>
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Purchase Price
-                  </label>
-                  <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                    <span className="px-3 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-r border-gray-200 flex items-center">
-                      Rs
-                    </span>
-                    <input
-                      type="number"
-                      min="0"
-                      value={purchasePrice}
-                      onChange={(e) => handlePurchasePriceChange(Number(e.target.value))}
-                      className="w-full px-3 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Row 2: Retail % / Retail Price, Wholesale % / Wholesale Price */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Retail Group */}
-                <div className="grid grid-cols-2 gap-2 sm:col-span-2 pt-2 border-t border-gray-100">
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Retail %
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <input
-                        type="number"
-                        min="0"
-                        value={retailPct}
-                        onChange={(e) => handleRetailPctChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                      <span className="px-2.5 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-l border-gray-200 flex items-center">
-                        %
-                      </span>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Retail Price
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <span className="px-2 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-r border-gray-200 flex items-center">
-                        Rs
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        value={retailPrice}
-                        onChange={(e) => handleRetailPriceChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Wholesale Group */}
-                <div className="grid grid-cols-2 gap-2 sm:col-span-2 pt-2 border-t border-gray-100">
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Wholesale %
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <input
-                        type="number"
-                        min="0"
-                        value={wholesalePct}
-                        onChange={(e) => handleWholesalePctChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                      <span className="px-2.5 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-l border-gray-200 flex items-center">
-                        %
-                      </span>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Wholesale Price
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <span className="px-2 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-r border-gray-200 flex items-center">
-                        Rs
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        value={wholesalePrice}
-                        onChange={(e) => handleWholesalePriceChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Distributor Group */}
-                <div className="grid grid-cols-2 gap-2 sm:col-span-2 pt-2 border-t border-gray-100">
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Distributor % (Discount)
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <input
-                        type="number"
-                        min="0"
-                        value={distributorPct}
-                        onChange={(e) => handleDistributorPctChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                      <span className="px-2.5 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-l border-gray-200 flex items-center">
-                        %
-                      </span>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Distributor Price
-                    </label>
-                    <div className="relative flex rounded-xl border border-gray-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-brand-blue">
-                      <span className="px-2 py-2 bg-gray-50 text-gray-500 text-xs font-semibold border-r border-gray-200 flex items-center">
-                        Rs
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        value={distributorPrice}
-                        onChange={(e) => handleDistributorPriceChange(Number(e.target.value))}
-                        className="w-full px-2.5 py-2 text-sm font-semibold text-gray-800 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Stock Initialization & Reorder Thresholds */}
-              <div className="pt-4 border-t border-gray-100">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-gray-700 mb-3 flex items-center gap-1.5">
-                  <Package className="w-3.5 h-3.5 text-brand-blue" />
-                  <span>Initial Stock & Reorder Alerts</span>
-                </h4>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50/70 p-4 rounded-xl border border-gray-100">
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Initial Opening Stock (Units)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={initialStock}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setInitialStock(raw === '' ? '' : Math.max(0, parseInt(raw, 10) || 0));
-                      }}
-                      onBlur={() => {
-                        if (initialStock === '') setInitialStock(0);
-                      }}
-                      className="w-full px-3 py-2 bg-white rounded-lg border border-gray-200 text-sm font-semibold text-gray-800 focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue focus:outline-none"
-                    />
-                    <p className="text-[11px] text-gray-500 mt-1">Leave 0 if no initial floor inventory exists.</p>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Minimum Stock (Reorder Threshold)
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      value={minStockQty}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setMinStockQty(raw === '' ? '' : Math.max(0, parseInt(raw, 10) || 0));
-                      }}
-                      onBlur={() => {
-                        if (minStockQty === '') setMinStockQty(0);
-                      }}
-                      className="w-full px-3 py-2 bg-white rounded-lg border border-gray-200 text-sm font-semibold text-gray-800 focus:ring-2 focus:ring-blue-500/20 focus:border-brand-blue focus:outline-none"
-                    />
-                    <p className="text-[11px] text-gray-500 mt-1">Triggers low stock warnings when stock &le; threshold.</p>
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* Modular Memoized Pricing & Initial Stock Section */}
+            <ProductPricingSection
+              pricing={pricing}
+              initialStock={initialStock}
+              minStockQty={minStockQty}
+              onListPriceChange={handleListPriceChange}
+              onPurchasePctChange={handlePurchasePctChange}
+              onPurchasePriceChange={handlePurchasePriceChange}
+              onRetailPctChange={handleRetailPctChange}
+              onRetailPriceChange={handleRetailPriceChange}
+              onWholesalePctChange={handleWholesalePctChange}
+              onWholesalePriceChange={handleWholesalePriceChange}
+              onDistributorPctChange={handleDistributorPctChange}
+              onDistributorPriceChange={handleDistributorPriceChange}
+              onInitialStockChange={setInitialStock}
+              onMinStockQtyChange={setMinStockQty}
+            />
 
             {/* Action Buttons */}
             <div className="pt-4 border-t border-gray-100 flex items-center justify-between gap-3">
@@ -1284,170 +1006,173 @@ function NewProductContent() {
           </form>
         </div>
 
-        {/* Right Column: Live Sticky Product Preview (Screenshot 2) */}
-        <div className="lg:col-span-5 sticky top-6">
-          <div className="bg-white rounded-2xl border border-gray-200/80 p-5 shadow-2xs space-y-5">
-            {/* Header */}
-            <div className="flex items-center gap-2 pb-3 border-b border-gray-100">
-              <Eye className="w-4 h-4 text-brand-blue" />
-              <h3 className="text-sm font-bold text-gray-900 tracking-tight">
-                Product Preview
-              </h3>
-            </div>
-
-            {/* Product Line Image / Vector Card */}
-            <div className="bg-blue-50/60 border border-blue-100/70 rounded-2xl p-6 flex items-center justify-center min-h-[140px] overflow-hidden">
-              {selectedProductLine?.imageUrl ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={selectedProductLine.imageUrl}
-                  alt={autoProductName}
-                  className="max-h-32 max-w-full object-contain rounded-xl"
-                  onError={(e) => {
-                    e.currentTarget.src = '/assets/mattress/foam1.png';
-                  }}
-                />
-              ) : (
-                <div className="flex flex-col items-center justify-center gap-2">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src="/assets/mattress/foam1.png"
-                    alt="Dummy Mattress"
-                    className="max-h-24 max-w-full object-contain"
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none';
-                    }}
-                  />
-                  <span className="text-[10px] text-slate-400 font-medium">Default Display Image</span>
-                </div>
-              )}
-            </div>
-
-            {/* Product Title and Type Pill */}
-            <div>
-              <h4 className="text-base font-bold text-gray-900 tracking-tight leading-snug">
-                {autoProductName}
-              </h4>
-              <div className="mt-1.5">
-                <span className="inline-block px-2.5 py-0.5 bg-blue-50 border border-blue-100 text-brand-blue rounded-full text-xs font-semibold">
-                  Mattress
-                </span>
-              </div>
-            </div>
-
-            {/* Specification Breakdown */}
-            <div className="space-y-2.5 text-xs border-t border-gray-100 pt-3">
-              <div className="flex items-center justify-between text-gray-600">
-                <span className="flex items-center gap-2">
-                  <Package className="w-3.5 h-3.5 text-gray-400" />
-                  <span>Brand</span>
-                </span>
-                <span className="font-bold text-gray-800">
-                  {selectedBrand?.name || '—'}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span className="flex items-center gap-2">
-                  <Tag className="w-3.5 h-3.5 text-gray-400" />
-                  <span>Category</span>
-                </span>
-                <span className="font-bold text-gray-800">
-                  {selectedCategory?.name || '—'}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span className="flex items-center gap-2">
-                  <Maximize2 className="w-3.5 h-3.5 text-gray-400" />
-                  <span>Size</span>
-                </span>
-                <span className="font-bold text-gray-800">
-                  {getSizeLabel(selectedSize)}
-                </span>
-              </div>
-
-              {brandRequiresThickness && (
-                <div className="flex items-center justify-between text-gray-600">
-                  <span className="flex items-center gap-2">
-                    <Sliders className="w-3.5 h-3.5 text-gray-400" />
-                    <span>Thickness</span>
-                  </span>
-                  <span className="font-bold text-gray-800">
-                    {getThicknessLabel(selectedThickness)}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* Pricing Breakdown */}
-            <div className="space-y-2.5 text-xs border-t border-gray-100 pt-3">
-              <div className="flex items-center gap-1.5 font-bold text-gray-900 mb-2">
-                <DollarSign className="w-3.5 h-3.5 text-brand-blue" />
-                <span>Pricing</span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span>List Price</span>
-                <span className="font-bold text-gray-900 font-mono">
-                  Rs {listPrice.toLocaleString()}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span>Purchase Price</span>
-                <span className="font-bold text-gray-800 font-mono">
-                  Rs {purchasePrice.toLocaleString()} <span className="font-normal text-gray-500">({purchasePct}%)</span>
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span>Retail Price</span>
-                <span className="font-bold text-gray-800 font-mono">
-                  Rs {retailPrice.toLocaleString()} <span className="font-normal text-gray-500">({retailPct}%)</span>
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span>Wholesale Price</span>
-                <span className="font-bold text-gray-800 font-mono">
-                  Rs {wholesalePrice.toLocaleString()} <span className="font-normal text-gray-500">({wholesalePct}%)</span>
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600">
-                <span>Distributor Price</span>
-                <span className="font-bold text-gray-800 font-mono">
-                  Rs {distributorPrice.toLocaleString()} <span className="font-normal text-gray-500">({distributorPct}%)</span>
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between text-gray-600 pt-2 border-t border-gray-100">
-                <span>Initial Stock / Min Threshold</span>
-                <span className="font-bold text-gray-800 font-mono">
-                  {initialStock} units <span className="font-normal text-gray-500">(Min: {minStockQty})</span>
-                </span>
-              </div>
-            </div>
-
-            {/* Stock Info Note */}
-            <div className="mt-4 p-3 bg-gray-50 border border-gray-100 rounded-xl flex items-center gap-2 text-xs text-gray-500 font-medium">
-              <Info className="w-3.5 h-3.5 text-brand-blue shrink-0" />
-              <span>Floor inventory is automatically synchronized with Opening Stock.</span>
-            </div>
-          </div>
-        </div>
+        {/* Right Column: Sticky Live Preview */}
+        <ProductPreviewCard
+          autoProductName={autoProductName}
+          imageUrl={selectedProductLine?.imageUrl}
+          brandName={selectedBrand?.name}
+          categoryName={selectedCategory?.name}
+          sizeLabel={getSizeLabel(selectedSize)}
+          brandRequiresThickness={brandRequiresThickness}
+          thicknessLabel={getThicknessLabel(selectedThickness)}
+          pricing={pricing}
+          initialStock={initialStock}
+          minStockQty={minStockQty}
+        />
       </div>
 
       <Toast toast={toast} onClose={() => setToast(null)} />
-    </AppLayout>
+    </>
   );
 }
 
-export default function NewProductPage() {
+export default function NewProductClient() {
+  const searchParams = useSearchParams();
+  const editSku = searchParams?.get('edit') || '';
+  const editBranchIdParam = searchParams?.get('branchId') || '';
+
+  const currentUser = useAppSelector((state) => state.auth.currentUser);
+  const persistedBranchId = useAppSelector((state) => state.productsUi.selectedBranchId);
+  const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
+  const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE === 'backend';
+  const isEditMode = Boolean(editSku);
+  const effectiveEditBranchId = editBranchIdParam || (!isSuperAdmin ? currentUser?.assignedBranchId : persistedBranchId) || undefined;
+
+  // Backend master data queries (skipped in demo mode)
+  const { data: backendBrands = [] } = useGetBackendBrandsQuery(undefined, { skip: !isBackendMode });
+  const { data: backendCategories = [] } = useGetBackendCategoriesQuery(undefined, { skip: !isBackendMode });
+  const { data: backendProductLines = [] } = useGetBackendProductLinesQuery(undefined, { skip: !isBackendMode });
+  const { data: backendSizes = [] } = useGetBackendSizesQuery(undefined, { skip: !isBackendMode });
+  const { data: backendThicknesses = [] } = useGetBackendThicknessesQuery(undefined, { skip: !isBackendMode });
+  const { data: branches = [] } = useGetBranchesQuery(undefined, {
+    skip: isEditMode || !isSuperAdmin || !isBackendMode,
+  });
+
+  // Demo master data queries (strictly skipped in backend mode!)
+  const { data: demoBrands = [] } = useGetDemoBrandsQuery(undefined, { skip: isBackendMode });
+  const { data: demoCategories = [] } = useGetDemoCategoriesQuery(undefined, { skip: isBackendMode });
+  const { data: demoSizes = [] } = useGetDemoSizesQuery(undefined, { skip: isBackendMode });
+  const { data: demoThicknesses = [] } = useGetDemoThicknessQuery(undefined, { skip: isBackendMode });
+
+  const brands = useMemo(
+    () => (isBackendMode ? backendBrands : demoBrands),
+    [isBackendMode, backendBrands, demoBrands]
+  );
+  const categories = useMemo(
+    () => (isBackendMode ? backendCategories : demoCategories),
+    [isBackendMode, backendCategories, demoCategories]
+  );
+  const sizes = useMemo(
+    () => (isBackendMode ? backendSizes : demoSizes),
+    [isBackendMode, backendSizes, demoSizes]
+  );
+  const thicknesses = useMemo(
+    () => (isBackendMode ? backendThicknesses : demoThicknesses),
+    [isBackendMode, backendThicknesses, demoThicknesses]
+  );
+
+  const productLines: ProductLineOption[] = useMemo(() => {
+    const raw = Array.isArray(backendProductLines)
+      ? backendProductLines
+      : ((backendProductLines as unknown as { data?: unknown[] })?.data || []);
+    return raw.map((item) => {
+      const pl = item as {
+        id?: string;
+        _id?: string;
+        brandId?: string | { _id?: string };
+        categoryId?: string | { _id?: string };
+        name?: string;
+        code?: string;
+        imageUrl?: string;
+      };
+      return {
+        id: String(pl.id || pl._id || ''),
+        brandId: String(typeof pl.brandId === 'object' && pl.brandId !== null ? pl.brandId._id : pl.brandId || ''),
+        categoryId: String(typeof pl.categoryId === 'object' && pl.categoryId !== null ? pl.categoryId._id : pl.categoryId || ''),
+        name: pl.name || '',
+        code: pl.code || '',
+        imageUrl: pl.imageUrl || '',
+      };
+    });
+  }, [backendProductLines]);
+
+  const {
+    data: skuResponse,
+    isLoading: isLoadingSku,
+    isError: isSkuError,
+  } = useGetSkuByIdQuery(
+    effectiveEditBranchId ? { id: editSku, branchId: effectiveEditBranchId } : editSku,
+    { skip: !editSku || !isBackendMode }
+  );
+  const backendSku = skuResponse?.data;
+
+  const editingVariant: EditingSkuData | null = useMemo(() => {
+    if (!editSku) return null;
+    if (isBackendMode) {
+      return (backendSku as EditingSkuData | undefined) || null;
+    }
+    return (variantsRepository.getBySku(editSku) as EditingSkuData | null) || null;
+  }, [editSku, isBackendMode, backendSku]);
+
+  const defaultBranchId = useMemo(() => {
+    if (!isSuperAdmin) {
+      return currentUser?.assignedBranchId || (currentUser as { branchId?: string })?.branchId || '';
+    }
+    if (persistedBranchId) return persistedBranchId;
+    if (branches.length > 0) {
+      const dura = branches.find(
+        (b) => b.name?.toLowerCase().includes('dura') || b.code?.toLowerCase().includes('312')
+      );
+      return dura ? dura.id : branches[0].id;
+    }
+    return '';
+  }, [isSuperAdmin, currentUser, persistedBranchId, branches]);
+
+  // Show clean skeleton while Edit mode SKU loads (prevents flashing default values!)
+  if (isEditMode && isBackendMode && isLoadingSku && !editingVariant) {
+    return <ProductFormSkeleton />;
+  }
+
+  if (isEditMode && isBackendMode && isSkuError && !editingVariant) {
+    return (
+      <div className="max-w-lg mx-auto mt-10 bg-white rounded-2xl border border-rose-200 p-8 text-center shadow-2xs font-sans">
+        <AlertCircle className="w-10 h-10 text-rose-500 mx-auto mb-3" />
+        <h2 className="text-lg font-bold text-gray-900">Product SKU Not Found</h2>
+        <p className="text-xs text-gray-500 mt-1">
+          Could not load product details for <span className="font-mono font-semibold">{editSku}</span>.
+        </p>
+        <Link
+          href="/products"
+          className="mt-5 inline-flex items-center gap-2 px-4 py-2 bg-brand-blue text-white rounded-xl text-xs font-bold hover:bg-blue-700 transition-colors"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Back to Products</span>
+        </Link>
+      </div>
+    );
+  }
+
+  const formKey = isEditMode
+    ? `edit-${editingVariant?.id || editSku}`
+    : 'create-product';
+
   return (
-    <Suspense fallback={<div className="p-8 text-center text-gray-500 font-sans">Loading Product Form...</div>}>
-      <NewProductContent />
-    </Suspense>
+    <ProductFormBody
+      key={formKey}
+      isEditMode={isEditMode}
+      isBackendMode={isBackendMode}
+      editSku={editSku}
+      editBranchId={effectiveEditBranchId}
+      editingVariant={editingVariant}
+      brands={brands}
+      categories={categories}
+      productLines={productLines}
+      sizes={sizes}
+      thicknesses={thicknesses}
+      branches={branches}
+      defaultBranchId={defaultBranchId}
+      isSuperAdmin={isSuperAdmin}
+      hasAssignedBranch={Boolean(currentUser?.assignedBranchId || (currentUser as { branchId?: string })?.branchId)}
+    />
   );
 }

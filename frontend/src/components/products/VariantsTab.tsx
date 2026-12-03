@@ -24,6 +24,12 @@ import PriceHistoryModal from './PriceHistoryModal';
 import VariantStatusModal from './VariantStatusModal';
 import VariantGeneratorModal from './VariantGeneratorModal';
 import {
+  buildDimensionTokens,
+  parseSearchQuery,
+  prepareSearchDocument,
+  scoreSearchDocument,
+} from '@/utils/searchRanker';
+import {
   Search,
   RotateCcw,
   Sparkles,
@@ -77,23 +83,19 @@ export default function VariantsTab({
   const sizeMap = useMemo(() => new Map<string, MattressSize>(sizes.map((s) => [s.id, s])), [sizes]);
   const thicknessMap = useMemo(() => new Map<string, MattressThickness>(thicknessList.map((t) => [t.id, t])), [thicknessList]);
 
-  // Filtered variants
+  // Filtered variants with unified smart search & shorthand support
   const filteredVariants = useMemo(() => {
-    return variants.filter((v: ProductVariant) => {
+    const parsedQuery = parseSearchQuery(searchQuery);
+    const isSearching = parsedQuery.tokens.length > 0;
+    const scored: Array<{ variant: ProductVariant; score: number }> = [];
+
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
       const prod = productMap.get(v.productId);
       const brand = prod ? brandMap.get(prod.brandId) : null;
       const cat = prod ? categoryMap.get(prod.categoryId) : null;
       const sz = sizeMap.get(v.sizeId);
       const th = thicknessMap.get(v.thicknessId);
-
-      const query = searchQuery.toLowerCase();
-      const matchesSearch =
-        v.sku.toLowerCase().includes(query) ||
-        (prod && prod.name.toLowerCase().includes(query)) ||
-        (brand && brand.name.toLowerCase().includes(query)) ||
-        (cat && cat.name.toLowerCase().includes(query)) ||
-        (sz && sz.displayLabel.toLowerCase().includes(query)) ||
-        (th && th.displayLabel.toLowerCase().includes(query));
 
       const matchesBrand = brandFilter === 'all' || (prod && prod.brandId === brandFilter);
       const matchesCategory = categoryFilter === 'all' || (prod && prod.categoryId === categoryFilter);
@@ -102,15 +104,45 @@ export default function VariantsTab({
       const matchesStatus =
         statusFilter === 'all' || v.status.toLowerCase() === statusFilter.toLowerCase();
 
-      return (
-        matchesSearch &&
-        matchesBrand &&
-        matchesCategory &&
-        matchesSize &&
-        matchesThickness &&
-        matchesStatus
-      );
-    });
+      if (!matchesBrand || !matchesCategory || !matchesSize || !matchesThickness || !matchesStatus) {
+        continue;
+      }
+
+      if (!isSearching) {
+        scored.push({ variant: v, score: 0 });
+        continue;
+      }
+
+      const vExtra = v as ProductVariant & { posDisplayName?: string };
+      const doc = prepareSearchDocument({
+        posDisplayName: vExtra.posDisplayName || prod?.posDisplayName || '',
+        productLineName: prod?.productLineName || '',
+        productName: prod?.name || '',
+        sku: v.sku || '',
+        brandName: brand?.name || '',
+        categoryName: cat?.name || '',
+        sizeLabel: sz?.displayLabel || '',
+        thicknessLabel: th?.displayLabel || '',
+        dimensions: buildDimensionTokens(
+          sz?.displayLabel,
+          th?.displayLabel,
+          sz?.length,
+          sz?.width,
+          th?.value
+        ),
+      });
+
+      const score = scoreSearchDocument(doc, parsedQuery);
+      if (score !== null) {
+        scored.push({ variant: v, score });
+      }
+    }
+
+    if (isSearching) {
+      scored.sort((a, b) => b.score - a.score);
+    }
+
+    return scored.map((entry) => entry.variant);
   }, [
     variants,
     searchQuery,

@@ -1,7 +1,7 @@
 'use client';
 
 import { isPillowCategory } from '@/lib/pos/pillowCategory';
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, memo } from 'react';
 import Image from 'next/image';
 import {
   CatalogueProduct,
@@ -28,176 +28,7 @@ interface ProductGridProps {
   onStockFilterChange?: (filter: 'ALL' | 'IN_STOCK' | 'OUT_OF_STOCK') => void;
 }
 
-// Ultra-realistic 3D isometric mattress illustration matching the reference screenshot
-function RealisticMattressImage({ name, index }: { name: string; index: number }) {
-  const colorThemes = [
-    {
-      top: '#e0edff',
-      topGrad: '#f0f6ff',
-      sideLeft: '#3b82f6',
-      sideRight: '#1d4ed8',
-      ribbon: '#1e40af',
-      border: '#93c5fd',
-      quilt: '#93c5fd',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-    {
-      top: '#fef3c7',
-      topGrad: '#fffbeb',
-      sideLeft: '#d97706',
-      sideRight: '#b45309',
-      ribbon: '#92400e',
-      border: '#fde68a',
-      quilt: '#fcd34d',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-    {
-      top: '#f1f5f9',
-      topGrad: '#f8fafc',
-      sideLeft: '#64748b',
-      sideRight: '#475569',
-      ribbon: '#334155',
-      border: '#cbd5e1',
-      quilt: '#94a3b8',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-    {
-      top: '#fce7f3',
-      topGrad: '#fdf2f8',
-      sideLeft: '#ec4899',
-      sideRight: '#be185d',
-      ribbon: '#9d174d',
-      border: '#fbcfe8',
-      quilt: '#f472b6',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-    {
-      top: '#cffafe',
-      topGrad: '#ecfeff',
-      sideLeft: '#06b6d4',
-      sideRight: '#0e7490',
-      ribbon: '#155e75',
-      border: '#a5f3fc',
-      quilt: '#67e8f9',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-    {
-      top: '#fef9c3',
-      topGrad: '#fefce8',
-      sideLeft: '#eab308',
-      sideRight: '#a16207',
-      ribbon: '#854d0e',
-      border: '#fef08a',
-      quilt: '#fde047',
-      textColor: '#ffffff',
-      label: 'Durafoam',
-    },
-  ];
-
-  const theme = colorThemes[index % colorThemes.length];
-  const brandLabel = name.toUpperCase().includes('MOLTY') ? 'MoltyFoam' : 'Durafoam';
-
-  return (
-    <div className="w-full h-full flex items-center justify-center p-2 relative select-none">
-      <svg
-        viewBox="0 0 200 130"
-        className="w-full h-full max-h-[115px] drop-shadow-md select-none transition-transform duration-200 group-hover:scale-105"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <defs>
-          <linearGradient id={`topGrad-${index}`} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor={theme.topGrad} />
-            <stop offset="100%" stopColor={theme.top} />
-          </linearGradient>
-          <linearGradient id={`sideL-${index}`} x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor={theme.sideLeft} />
-            <stop offset="100%" stopColor={theme.sideRight} />
-          </linearGradient>
-          <filter id={`shadow-${index}`} x="-10%" y="-10%" width="130%" height="130%">
-            <feDropShadow dx="0" dy="6" stdDeviation="5" floodColor="#000000" floodOpacity="0.15" />
-          </filter>
-        </defs>
-
-        {/* Soft Ground Shadow */}
-        <ellipse cx="100" cy="116" rx="75" ry="12" fill="#cbd5e1" opacity="0.45" />
-
-        {/* 3D Isometric Mattress Block */}
-        <g filter={`url(#shadow-${index})`}>
-          {/* Top Quilted Pillow Surface */}
-          <polygon
-            points="100,20 178,54 100,88 22,54"
-            fill={`url(#topGrad-${index})`}
-            stroke={theme.border}
-            strokeWidth="1.5"
-          />
-
-          {/* Quilt stitching pattern (diamond tufting) */}
-          <line x1="60" y1="37" x2="140" y2="71" stroke={theme.quilt} strokeWidth="1" strokeDasharray="3,3" opacity="0.8" />
-          <line x1="140" y1="37" x2="60" y2="71" stroke={theme.quilt} strokeWidth="1" strokeDasharray="3,3" opacity="0.8" />
-          <line x1="38" y1="46" x2="118" y2="80" stroke={theme.quilt} strokeWidth="1" strokeDasharray="3,3" opacity="0.7" />
-          <line x1="162" y1="46" x2="82" y2="80" stroke={theme.quilt} strokeWidth="1" strokeDasharray="3,3" opacity="0.7" />
-
-          {/* Quilt Tuft Buttons */}
-          <circle cx="100" cy="54" r="2" fill={theme.quilt} />
-          <circle cx="80" cy="45" r="1.5" fill={theme.quilt} />
-          <circle cx="120" cy="63" r="1.5" fill={theme.quilt} />
-          <circle cx="120" cy="45" r="1.5" fill={theme.quilt} />
-          <circle cx="80" cy="63" r="1.5" fill={theme.quilt} />
-          <circle cx="60" cy="54" r="1.5" fill={theme.quilt} />
-          <circle cx="140" cy="54" r="1.5" fill={theme.quilt} />
-
-          {/* Left Foam Border Face */}
-          <polygon
-            points="22,54 100,88 100,112 22,78"
-            fill={`url(#sideL-${index})`}
-            stroke={theme.border}
-            strokeWidth="1"
-          />
-
-          {/* Brand Ribbon on the Left Side Face */}
-          <polygon
-            points="38,72 84,92 84,103 38,83"
-            fill={theme.ribbon}
-            opacity="0.9"
-          />
-          <text
-            x="61"
-            y="91"
-            fill={theme.textColor}
-            fontSize="6.5"
-            fontWeight="bold"
-            textAnchor="middle"
-            fontFamily="sans-serif"
-            letterSpacing="0.5"
-            transform="rotate(13 61 91)"
-          >
-            {brandLabel}
-          </text>
-
-          {/* Right Foam Border Face */}
-          <polygon
-            points="100,88 178,54 178,78 100,112"
-            fill={theme.sideRight}
-            stroke={theme.border}
-            strokeWidth="1"
-            opacity="0.9"
-          />
-
-          {/* Piping edge highlight */}
-          <line x1="22" y1="54" x2="100" y2="88" stroke="#ffffff" strokeWidth="1.2" opacity="0.6" />
-          <line x1="100" y1="88" x2="178" y2="54" stroke="#ffffff" strokeWidth="1.2" opacity="0.4" />
-        </g>
-      </svg>
-    </div>
-  );
-}
-
-export default function ProductGrid({
+const ProductGrid = memo(function ProductGrid({
   brandName,
   products,
   variantsByProductId,
@@ -207,8 +38,6 @@ export default function ProductGrid({
   saleType = 'WALK_IN',
   selectedSizeId = 'ALL',
   selectedThicknessId = 'ALL',
-  sizes = [],
-  thicknesses = [],
   stockFilter: stockFilterProp,
   onStockFilterChange: onStockFilterChangeProp,
 }: ProductGridProps) {
@@ -313,16 +142,16 @@ export default function ProductGrid({
               type="button"
               onClick={() => setStockFilter('IN_STOCK')}
               className={`relative px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 flex items-center gap-1.5 cursor-pointer ${stockFilter === 'IN_STOCK'
-                  ? 'bg-white text-emerald-800 shadow-xs ring-1 ring-emerald-500/20'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                ? 'bg-white text-emerald-800 shadow-xs ring-1 ring-emerald-500/20'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
                 }`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               <span>In Stock</span>
               <span
                 className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono transition-colors ${stockFilter === 'IN_STOCK'
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                    : 'bg-slate-200 text-slate-600'
+                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                  : 'bg-slate-200 text-slate-600'
                   }`}
               >
                 {counts.inStock}
@@ -334,16 +163,16 @@ export default function ProductGrid({
               type="button"
               onClick={() => setStockFilter('OUT_OF_STOCK')}
               className={`relative px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 flex items-center gap-1.5 cursor-pointer ${stockFilter === 'OUT_OF_STOCK'
-                  ? 'bg-white text-rose-800 shadow-xs ring-1 ring-rose-500/20'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                ? 'bg-white text-rose-800 shadow-xs ring-1 ring-rose-500/20'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
                 }`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
               <span>Out of Stock</span>
               <span
                 className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono transition-colors ${stockFilter === 'OUT_OF_STOCK'
-                    ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                    : 'bg-slate-200 text-slate-600'
+                  ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                  : 'bg-slate-200 text-slate-600'
                   }`}
               >
                 {counts.outOfStock}
@@ -355,15 +184,15 @@ export default function ProductGrid({
               type="button"
               onClick={() => setStockFilter('ALL')}
               className={`relative px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 flex items-center gap-1.5 cursor-pointer ${stockFilter === 'ALL'
-                  ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-300'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
+                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-300'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
                 }`}
             >
               <span>All</span>
               <span
                 className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono transition-colors ${stockFilter === 'ALL'
-                    ? 'bg-slate-800 text-white'
-                    : 'bg-slate-200 text-slate-600'
+                  ? 'bg-slate-800 text-white'
+                  : 'bg-slate-200 text-slate-600'
                   }`}
               >
                 {counts.all}
@@ -415,11 +244,15 @@ export default function ProductGrid({
             {filteredProducts.map((product, idx) => {
               const { startingPrice, inStock, totalAvailable } = productMetricsMap.get(product.id) || { startingPrice: 0, inStock: false, totalAvailable: 0 };
               const isSelected = selectedProductId === product.id;
-              // { console.log(product?.category?.name) }
               return (
                 <div
                   key={product.id}
                   onClick={() => onSelectProduct(product)}
+                  style={
+                    idx >= 8
+                      ? { contentVisibility: 'auto', containIntrinsicSize: 'auto 230px' }
+                      : undefined
+                  }
                   className={`group bg-white rounded-2xl border-2 p-3.5 flex flex-col justify-between transition-all duration-150 cursor-pointer ${isSelected
                     ? 'border-[#1a73e8] shadow-sm ring-2 ring-blue-500/20'
                     : 'border-slate-200 hover:border-slate-300 hover:shadow-md'
@@ -459,7 +292,12 @@ export default function ProductGrid({
                         </span>
                       </div> */}
                       {(() => {
-                        const rawCat = product?.category?.name || (product as any)?.categoryName || (typeof product?.category === 'string' ? product.category : '') || 'Mattress';
+                        const prodExtra = product as CatalogueProduct & { categoryName?: string };
+                        const rawCat =
+                          product?.category?.name ||
+                          prodExtra?.categoryName ||
+                          (typeof product?.category === 'string' ? product.category : '') ||
+                          'Mattress';
                         const displayCat = rawCat && rawCat.trim() ? rawCat.trim() : 'Mattress';
                         return (
                           <p className="font-bold text-sm text-slate-500 leading-snug line-clamp-1 font-sans" style={{ fontSize: '14px' }}>
@@ -468,8 +306,11 @@ export default function ProductGrid({
                         );
                       })()}
                       <h3 className="font-bold text-sm text-slate-900  font-sans" style={{ fontSize: '17px' }}>
-                        {/* {product.name} */}
-                        {isPillowCategory(product.category?.name) ? product.name : product.productLineName || (product as any).productLine?.name || product.name}
+                        {isPillowCategory(product.category?.name)
+                          ? product.name
+                          : product.productLineName ||
+                          (product as CatalogueProduct & { productLine?: { name?: string } }).productLine?.name ||
+                          product.name}
                       </h3>
 
                     </div>
@@ -518,4 +359,6 @@ export default function ProductGrid({
       )}
     </div>
   );
-}
+});
+
+export default ProductGrid;

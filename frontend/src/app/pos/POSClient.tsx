@@ -1,11 +1,11 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ShoppingCart } from 'lucide-react';
 import { useAppSelector, useAppDispatch } from '@/store';
 import {
-  erpApi,
   useGetBranchesQuery as useGetDemoBranchesQuery,
   useGetBrandsQuery,
   useGetCategoriesQuery,
@@ -24,6 +24,8 @@ import {
 import {
   posApi,
   POS_API_BASE_URL,
+  POSRawRecord,
+  CustomerData,
   useGetPOSBootstrapQuery,
   useGetPOSOutOfStockQuery,
   useGetBranchesQuery as useGetBackendBranchesQuery,
@@ -40,11 +42,35 @@ import { catalogueApi } from '@/store/services/catalogueApi';
 import { inventoryApi } from '@/store/services/inventoryApi';
 import {
   saveMasterSnapshot,
+  saveOfflineCustomersSnapshot,
+  saveOfflineBranchesSnapshot,
   getMasterSnapshot,
+  getPendingCustomers,
   queueOfflineSale,
   POSMasterSnapshot,
 } from '@/lib/offline/posOfflineDb';
-import { usePOSOfflineSync, SyncResult } from '@/lib/offline/posOfflineSync';
+import {
+  usePOSOfflineSync,
+  useOnlineStatus,
+  useIsHydrated,
+} from '@/lib/offline/posOfflineSync';
+import {
+  resolvePOSBranches,
+  resolveActiveBranch,
+  mergeCustomersWithPending,
+  buildProductLineMaps,
+  normalizeBrandsList,
+  normalizeCategoriesList,
+  normalizeSizesList,
+  normalizeThicknessesList,
+  normalizeInventoryBalancesList,
+  mergeCatalogueProducts,
+  mergeProductVariants,
+  shouldPersistMasterSnapshot,
+  computePendingQuantities,
+  computeBranchBalances,
+  computeBranchProductIds,
+} from '@/lib/pos/posHydration';
 import { hasPermission } from '@/lib/permissions';
 import {
   CatalogueProduct,
@@ -66,27 +92,36 @@ import {
 import { STORAGE_KEYS } from '@/lib/demo-db/schema';
 import { demoStorage } from '@/lib/demo-db/storage';
 import POSHeader from '@/components/pos/POSHeader';
-import SaleTypeSelector from '@/components/pos/SaleTypeSelector';
-import RepriceConfirmModal from '@/components/pos/RepriceConfirmModal';
-import POSCustomerModal from '@/components/pos/POSCustomerModal';
 import BrandSelector from '@/components/pos/BrandSelector';
 import { isPillowCategory } from '@/lib/pos/pillowCategory';
 import CategorySidebar from '@/components/pos/CategorySidebar';
 import ProductGrid from '@/components/pos/ProductGrid';
-import ProductConfigModal from '@/components/pos/ProductConfigModal';
-import POSProductSearchModal from '@/components/pos/POSProductSearchModal';
 import POSCart from '@/components/pos/POSCart';
 import POSFooter from '@/components/pos/POSFooter';
-import InvoiceReceiptModal from '@/components/pos/InvoiceReceiptModal';
-import HeldSalesModal from '@/components/pos/HeldSalesModal';
-import POSSettingsModal from '@/components/pos/POSSettingsModal';
-import NewSaleConfirmModal from '@/components/pos/NewSaleConfirmModal';
-import PaymentCheckoutModal, { CheckoutSubmitData } from '@/components/pos/PaymentCheckoutModal';
-import Sidebar from '@/components/layout/Sidebar';
-import PendingOfflineSalesModal from '@/components/pos/PendingOfflineSalesModal';
+import POSLoadingSkeleton from '@/components/pos/POSLoadingSkeleton';
+import type { CheckoutSubmitData } from '@/components/pos/PaymentCheckoutModal';
 import { printThermalReceipt } from '@/utils/thermalPrinter';
 import Toast, { ToastMessage } from '@/components/common/Toast';
 import { buildInvoiceTimestamp } from '@/lib/pos/invoiceDate';
+import {
+  buildDimensionTokens,
+  parseSearchQuery,
+  prepareSearchDocument,
+  scoreSearchDocument,
+  PreparedSearchDocument,
+} from '@/utils/searchRanker';
+
+const RepriceConfirmModal = dynamic(() => import('@/components/pos/RepriceConfirmModal'), { ssr: false });
+const POSCustomerModal = dynamic(() => import('@/components/pos/POSCustomerModal'), { ssr: false });
+const ProductConfigModal = dynamic(() => import('@/components/pos/ProductConfigModal'), { ssr: false });
+const POSProductSearchModal = dynamic(() => import('@/components/pos/POSProductSearchModal'), { ssr: false });
+const PaymentCheckoutModal = dynamic(() => import('@/components/pos/PaymentCheckoutModal'), { ssr: false });
+const InvoiceReceiptModal = dynamic(() => import('@/components/pos/InvoiceReceiptModal'), { ssr: false });
+const HeldSalesModal = dynamic(() => import('@/components/pos/HeldSalesModal'), { ssr: false });
+const POSSettingsModal = dynamic(() => import('@/components/pos/POSSettingsModal'), { ssr: false });
+const NewSaleConfirmModal = dynamic(() => import('@/components/pos/NewSaleConfirmModal'), { ssr: false });
+const PendingOfflineSalesModal = dynamic(() => import('@/components/pos/PendingOfflineSalesModal'), { ssr: false });
+const Sidebar = dynamic(() => import('@/components/layout/Sidebar'), { ssr: false });
 
 function computeDefaultDueDate(days: number = 30): string {
   const d = new Date();
@@ -106,11 +141,8 @@ function POSContent() {
 
   // In production or with active API, default to backend mode unless explicitly overridden to 'demo'
   const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE !== 'demo';
-
-  const [isMounted, setIsMounted] = useState(false);
-  useEffect(() => {
-    setIsMounted(true);
-  }, []);
+  const isMounted = useIsHydrated();
+  const isNetworkOnline = useOnlineStatus();
 
   // Optimistic tracking for smooth instant stock updates after checkout
 
@@ -140,11 +172,12 @@ function POSContent() {
 
   // Offline Resilience & Synchronization
   const [offlineSnapshot, setOfflineSnapshot] = useState<POSMasterSnapshot | null>(null);
+  const [offlineSnapshotLoaded, setOfflineSnapshotLoaded] = useState<boolean>(false);
+  const [pendingOfflineCustomers, setPendingOfflineCustomers] = useState<Customer[]>([]);
 
-  // Single Consolidated POS Bootstrap Query (Replaces 8 separate parallel queries)
-  // Cache-first Stale-While-Revalidate: Loads instantly from cache on route change with background refresh
-  const { data: bootstrapData } = useGetPOSBootstrapQuery(undefined, {
-    skip: !isBackendMode,
+  // Single Consolidated POS Bootstrap Query — skipped immediately when offline
+  const { data: bootstrapData, isSuccess: isBootstrapSuccess } = useGetPOSBootstrapQuery(undefined, {
+    skip: !isBackendMode || !isNetworkOnline,
   });
 
   // Direct backend branches query skipped in backend mode because pos/bootstrap already returns all branches
@@ -162,82 +195,32 @@ function POSContent() {
   const { data: posSettings } = useGetPOSSettingsQuery(undefined, { skip: isBackendMode });
   const { data: demoHeldSales = [] } = useGetHeldSalesQuery(undefined, { skip: isBackendMode });
 
-  // Unified Branches (Guaranteed non-empty with multiple safety fallback layers)
-  const branches: Branch[] = useMemo(() => {
-    const bootstrapList = bootstrapData?.branches || [];
-    const backendBranchesList = backendBranches || [];
-    const demoList = demoBranches || [];
-    const offlineList = offlineSnapshot?.branches || (offlineSnapshot?.activeBranch ? [offlineSnapshot.activeBranch] : []);
+  // Unified Branches (Prefers live bootstrap -> cached branches -> saved offline snapshot -> user branch)
+  const branches: Branch[] = useMemo(
+    () =>
+      resolvePOSBranches({
+        bootstrapBranches: bootstrapData?.branches,
+        backendBranches: backendBranches as POSRawRecord[],
+        demoBranches: demoBranches as unknown as POSRawRecord[],
+        offlineSnapshot,
+        currentUser,
+      }),
+    [bootstrapData?.branches, backendBranches, demoBranches, offlineSnapshot, currentUser]
+  );
 
-    const rawList = bootstrapData?.branches
-      ? bootstrapList
-      : backendBranchesList.length > 0
-        ? backendBranchesList
-        : offlineList.length > 0
-          ? offlineList
-          : demoList;
-
-    let list = rawList.map((b: any) => ({
-      ...b,
-      id: String(b.id || b._id || ''),
-    })) as Branch[];
-
-    // Resilient fallback: ensure list is never empty in POS
-    if (list.length === 0) {
-      const userBranch = (currentUser as any)?.branch;
-      list = [{
-        id: String(currentUser?.assignedBranchId || currentUser?.branchId || userBranch?.id || '6af61ab1d8d8f3cefda444c0'),
-        name: userBranch?.name || 'Molty Store Korangi 2-1/2',
-        code: userBranch?.code || 'SHOP-SHOP212',
-        shopNumber: userBranch?.shopNumber || 'Shop#2 1/2',
-        type: (userBranch?.type as any) || 'RETAIL_STORE',
-        city: userBranch?.city || 'Karachi',
-        address: userBranch?.address || 'Commercial Market',
-        phone: userBranch?.phone || '03312625786',
-        isActive: true,
-      } as Branch];
-    }
-
-    return list;
-  }, [bootstrapData?.branches, backendBranches, demoBranches, offlineSnapshot, currentUser]);
-
-  // Active Terminal Branch (Always returns a valid branch)
-  const activeBranch = useMemo(() => {
-    const userBranchId = currentUser?.assignedBranchId || currentUser?.branchId;
-    if (userBranchId && !isSuperAdmin) {
-      const found = branches.find(
-        (b) =>
-          String(b.id) === String(userBranchId) ||
-          String((b as any)._id) === String(userBranchId) ||
-          String(b.code).toLowerCase() === String(userBranchId).toLowerCase()
-      );
-      if (found) return found;
-    }
-
-    if (isSuperAdmin && (posSettings?.selectedBranchId || posSettings?.branchId)) {
-      const targetId = posSettings?.selectedBranchId || posSettings?.branchId;
-      const found = branches.find((b) => b.id === targetId || (b as any)._id === targetId);
-      if (found) return found;
-    }
-
-    // If Super Admin switched fulfilling branch in the header switcher, use it if activeBranch not specifically locked
-    if (isSuperAdmin && selectedStockBranchId) {
-      const found = branches.find((b) => b.id === selectedStockBranchId || (b as any)._id === selectedStockBranchId);
-      if (found) return found;
-    }
-
-    if (userBranchId) {
-      const found = branches.find(
-        (b) =>
-          String(b.id) === String(userBranchId) ||
-          String((b as any)._id) === String(userBranchId) ||
-          String(b.code).toLowerCase() === String(userBranchId).toLowerCase()
-      );
-      if (found) return found;
-    }
-
-    return branches[0] || null;
-  }, [branches, currentUser, posSettings, isSuperAdmin, selectedStockBranchId]);
+  // Active Terminal Branch (Preserves offlineSnapshot.activeBranch cleanly during offline reboot)
+  const activeBranch = useMemo(
+    () =>
+      resolveActiveBranch({
+        branches,
+        currentUser,
+        posSettings,
+        isSuperAdmin,
+        selectedStockBranchId,
+        offlineActiveBranch: offlineSnapshot?.activeBranch,
+      }),
+    [branches, currentUser, posSettings, isSuperAdmin, selectedStockBranchId, offlineSnapshot?.activeBranch]
+  );
 
   // Effective stock branch (switched in header or own terminal branch)
   const effectiveStockBranchId = selectedStockBranchId || activeBranch?.id;
@@ -254,28 +237,29 @@ function POSContent() {
     return () => clearTimeout(handler);
   }, [searchQuery]);
 
-  // Progressive Staged Out-of-Stock Query:
-  // Immediately uses cached data on remount so returning from other pages has 0 delay and zero reload!
-  const shouldSkipOutOfStock = !isBackendMode;
+  // Progressive Staged Out-of-Stock Query — skipped cleanly when offline
+  const shouldSkipOutOfStock = !isBackendMode || !isNetworkOnline;
   const { data: outOfStockData } = useGetPOSOutOfStockQuery(
     effectiveStockBranchId ? { branchId: effectiveStockBranchId } : undefined,
     { skip: shouldSkipOutOfStock }
   );
 
-  // Eager Background Customers Warmup (Loads right alongside bootstrap and stays in 24h cache)
-  const { data: backendWarmedCustomers = [] } = useGetBackendCustomersQuery(
-    effectiveStockBranchId ? { branchId: effectiveStockBranchId } : undefined,
-    { skip: !isBackendMode }
-  );
+  // Eager Background Customers Warmup — skipped cleanly when offline
+  const { data: backendWarmedCustomers = [], isSuccess: isCustomersSuccess } =
+    useGetBackendCustomersQuery(
+      effectiveStockBranchId ? { branchId: effectiveStockBranchId } : undefined,
+      { skip: !isBackendMode || !isNetworkOnline }
+    );
 
-  const { data: backendHeldSales = [] } = useGetBackendHeldSalesQuery(undefined, { skip: !isBackendMode });
+  const { data: backendHeldSales = [] } = useGetBackendHeldSalesQuery(undefined, {
+    skip: !isBackendMode || !isNetworkOnline,
+  });
 
   // Mutations
   const [updateSettings] = useUpdatePOSSettingsMutation();
   const [holdSaleMutation] = useHoldSaleMutation();
   const [deleteHeldSaleMutation] = useDeleteHeldSaleMutation();
-  const [completeCheckoutMutation, { isLoading: isDemoCheckingOut }] =
-    useCompletePOSCheckoutMutation();
+  const [, { isLoading: isDemoCheckingOut }] = useCompletePOSCheckoutMutation();
 
   const [holdSaleBackendMutation] = useHoldSaleBackendMutation();
   const [deleteHeldSaleBackendMutation] = useDeleteHeldSaleBackendMutation();
@@ -285,7 +269,7 @@ function POSContent() {
 
   const { data: backendEditingInvoice } = useGetBackendInvoiceByIdQuery(
     editInvoiceId || '',
-    { skip: !isBackendMode || !editInvoiceId }
+    { skip: !isBackendMode || !isNetworkOnline || !editInvoiceId }
   );
 
   const [isLocalCheckingOut, setIsLocalCheckingOut] = useState<boolean>(false);
@@ -308,7 +292,7 @@ function POSContent() {
       [completeCheckoutBackendMutation]
     ),
     useCallback(
-      (result: SyncResult) => {
+      () => {
         dispatch(inventoryApi.util.invalidateTags(['StockBalance', 'InventorySummary', 'StockMovement']));
         dispatch(catalogueApi.util.invalidateTags(['Variant', 'Product']));
         dispatch(posApi.util.invalidateTags(['POSCatalogue', 'Customer', 'CustomerLedger']));
@@ -316,8 +300,10 @@ function POSContent() {
       [dispatch]
     ),
     useCallback(
-      async (customerData: any) => {
-        return await createCustomerBackendMutation(customerData).unwrap();
+      async (customerData: Partial<Customer>) => {
+        return await createCustomerBackendMutation(
+          customerData as Partial<CustomerData>
+        ).unwrap();
       },
       [createCustomerBackendMutation]
     )
@@ -326,32 +312,65 @@ function POSContent() {
   useEffect(() => {
     if (!isBackendMode || !isOnline) return;
 
+    let lastVisibilityInvalidate = 0;
     const refreshCatalogue = () => {
       if (document.visibilityState === 'visible') {
         dispatch(posApi.util.invalidateTags(['POSCatalogue']));
       }
     };
-    const changes = typeof EventSource === 'undefined' ? null : new EventSource(`${POS_API_BASE_URL}/pos/changes`, { withCredentials: true });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      // Only revalidate if tab was away at least 2 minutes
+      if (now - lastVisibilityInvalidate > 120000) {
+        lastVisibilityInvalidate = now;
+        refreshCatalogue();
+      }
+    };
+
+    const changes =
+      typeof EventSource === 'undefined'
+        ? null
+        : new EventSource(`${POS_API_BASE_URL}/pos/changes`, { withCredentials: true });
     if (changes) {
-      changes.onopen = refreshCatalogue;
       changes.onmessage = refreshCatalogue;
-    } else {
-      refreshCatalogue();
     }
-    document.addEventListener('visibilitychange', refreshCatalogue);
-    const fallback = window.setInterval(refreshCatalogue, 30000);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       changes?.close();
-      window.clearInterval(fallback);
-      document.removeEventListener('visibilitychange', refreshCatalogue);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [dispatch, isBackendMode, isOnline]);
 
-  // Load offline snapshot on mount
+  // Load offline snapshot & pending offline customers immediately on mount, and warm SW shell when online
   useEffect(() => {
-    getMasterSnapshot().then((snap) => {
-      if (snap) setOfflineSnapshot(snap);
-    });
+    let active = true;
+    Promise.all([getMasterSnapshot(), getPendingCustomers()])
+      .then(([snap, pendingCusts]) => {
+        if (!active) return;
+        if (snap) setOfflineSnapshot(snap);
+        if (Array.isArray(pendingCusts) && pendingCusts.length > 0) {
+          setPendingOfflineCustomers(pendingCusts.map((p) => p.customerData as Customer));
+        }
+        setOfflineSnapshotLoaded(true);
+      })
+      .catch(() => {
+        if (active) setOfflineSnapshotLoaded(true);
+      });
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.onLine &&
+      'serviceWorker' in navigator &&
+      navigator.serviceWorker.controller
+    ) {
+      navigator.serviceWorker.controller.postMessage({ type: 'CACHE_POS_SHELL' });
+    }
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Permission guard: If branch has POS permission disabled, redirect to unauthorized
@@ -363,63 +382,55 @@ function POSContent() {
 
   // Unified Data (Online Primary with Offline Snapshot Fallback)
   const brands: Brand[] = useMemo(() => {
-    const list = bootstrapData?.brands ?? offlineSnapshot?.brands ?? demoBrands;
-
-    return list.map((b: any) => ({
-      ...b,
-      id: String(b.id || b._id || ''),
-    })) as Brand[];
-  }, [bootstrapData?.brands, demoBrands, offlineSnapshot]);
+    const list =
+      bootstrapData?.brands ??
+      offlineSnapshot?.brands ??
+      (demoBrands as unknown as POSRawRecord[]);
+    return normalizeBrandsList(list as POSRawRecord[]);
+  }, [bootstrapData?.brands, demoBrands, offlineSnapshot?.brands]);
 
   const categories: Category[] = useMemo(() => {
-    const list = bootstrapData?.categories ?? offlineSnapshot?.categories ?? demoCategories;
-
-    return list.map((c: any) => ({
-      ...c,
-      id: String(c.id || c._id || ''),
-      brandId: String(c.brandId?._id || c.brandId || c.brand?._id || c.brand?.id || ''),
-      status: c.status || 'ACTIVE',
-    })) as Category[];
-  }, [bootstrapData?.categories, demoCategories, offlineSnapshot]);
+    const list =
+      bootstrapData?.categories ??
+      offlineSnapshot?.categories ??
+      (demoCategories as unknown as POSRawRecord[]);
+    return normalizeCategoriesList(list as POSRawRecord[]);
+  }, [bootstrapData?.categories, demoCategories, offlineSnapshot?.categories]);
 
   const sizes: MattressSize[] = useMemo(() => {
-    const list = bootstrapData?.sizes ?? offlineSnapshot?.sizes ?? demoSizes;
-
-    return list.map((s: any) => ({
-      ...s,
-      id: String(s.id || s._id || ''),
-      status: s.status || 'ACTIVE',
-    })) as MattressSize[];
-  }, [bootstrapData?.sizes, demoSizes, offlineSnapshot]);
+    const list =
+      bootstrapData?.sizes ??
+      offlineSnapshot?.sizes ??
+      (demoSizes as unknown as POSRawRecord[]);
+    return normalizeSizesList(list as POSRawRecord[]);
+  }, [bootstrapData?.sizes, demoSizes, offlineSnapshot?.sizes]);
 
   const thicknesses: MattressThickness[] = useMemo(() => {
-    const list = bootstrapData?.thicknesses ?? offlineSnapshot?.thicknesses ?? demoThicknesses;
+    const list =
+      bootstrapData?.thicknesses ??
+      offlineSnapshot?.thicknesses ??
+      (demoThicknesses as unknown as POSRawRecord[]);
+    return normalizeThicknessesList(list as POSRawRecord[]);
+  }, [bootstrapData?.thicknesses, demoThicknesses, offlineSnapshot?.thicknesses]);
 
-    return list.map((t: any) => ({
-      ...t,
-      id: String(t.id || t._id || ''),
-      value: Number(t.value || 0),
-      status: t.status || 'ACTIVE',
-    })) as MattressThickness[];
-  }, [bootstrapData?.thicknesses, demoThicknesses, offlineSnapshot]);
-
-  // Bootstrap / Warmed / Offline Customers
-  const masterCustomers: Customer[] = useMemo(() => {
-    let list: any[] = [];
-    if (Array.isArray(backendWarmedCustomers) && backendWarmedCustomers.length > 0) {
-      list = backendWarmedCustomers;
-    } else if (Array.isArray(bootstrapData?.customers) && bootstrapData.customers.length > 0) {
-      list = bootstrapData.customers;
-    } else if (Array.isArray(offlineSnapshot?.customers)) {
-      list = offlineSnapshot.customers;
-    }
-
-    return (list || []).map((c: any) => ({
-      ...c,
-      id: String(c.id || c._id || ''),
-      _id: String(c.id || c._id || ''),
-    })) as Customer[];
-  }, [backendWarmedCustomers, bootstrapData?.customers, offlineSnapshot?.customers]);
+  // Bootstrap / Warmed / Offline + Pending Offline Customers
+  const masterCustomers: Customer[] = useMemo(
+    () =>
+      mergeCustomersWithPending({
+        isBackendMode,
+        backendCustomers: backendWarmedCustomers as unknown as POSRawRecord[],
+        bootstrapCustomers: bootstrapData?.customers,
+        offlineCustomers: offlineSnapshot?.customers,
+        pendingCustomers: pendingOfflineCustomers,
+      }),
+    [
+      isBackendMode,
+      backendWarmedCustomers,
+      bootstrapData?.customers,
+      offlineSnapshot?.customers,
+      pendingOfflineCustomers,
+    ]
+  );
 
   // Fast O(1) Master Metadata Maps to completely eliminate repetitive .find() across thousands of variants
   const { categoryMap, brandMap, sizeMap, thicknessMap } = useMemo(() => {
@@ -434,196 +445,98 @@ function POSContent() {
     return { categoryMap: cMap, brandMap: bMap, sizeMap: sMap, thicknessMap: tMap };
   }, [categories, brands, sizes, thicknesses]);
 
-  const { productLineMap, productLineMapByCompound } = useMemo(() => {
-    const idMap = new Map<string, any>();
-    const compoundMap = new Map<string, any>();
-    (bootstrapData?.productLines || []).forEach((pl: any) => {
-      const id = String(pl.id || pl._id || '');
-      if (id) idMap.set(id, pl);
+  const rawProductLines = useMemo(
+    () => bootstrapData?.productLines ?? offlineSnapshot?.productLines ?? [],
+    [bootstrapData?.productLines, offlineSnapshot?.productLines]
+  );
 
-      const brandId = String(pl.brandId?._id || pl.brandId?.id || pl.brandId || '');
-      const categoryId = String(pl.categoryId?._id || pl.categoryId?.id || pl.categoryId || '');
-      const name = String(pl.name || '').trim().toLowerCase();
-      if (brandId && categoryId && name) {
-        compoundMap.set(`${brandId}_${categoryId}_${name}`, pl);
-      }
-    });
-    return { productLineMap: idMap, productLineMapByCompound: compoundMap };
-  }, [bootstrapData?.productLines]);
+  const { productLineMap, productLineMapByCompound } = useMemo(
+    () => buildProductLineMaps(rawProductLines as POSRawRecord[]),
+    [rawProductLines]
+  );
 
-  const hasBootstrapData = !!bootstrapData;
-  const products: CatalogueProduct[] = useMemo(() => {
-    const backendInStock = bootstrapData?.products || [];
-    const backendOutOfStock = outOfStockData?.products || [];
-    const offlineList = offlineSnapshot?.products || [];
-    const demoList = demoProducts || [];
+  const hasBootstrapData = Boolean(bootstrapData);
+  const products: CatalogueProduct[] = useMemo(
+    () =>
+      mergeCatalogueProducts({
+        hasBootstrapData,
+        bootstrapProducts: bootstrapData?.products,
+        outOfStockProducts: outOfStockData?.products,
+        offlineProducts: offlineSnapshot?.products,
+        demoProducts,
+        categoryMap,
+        brandMap,
+        productLineMap,
+        productLineMapByCompound,
+      }),
+    [
+      hasBootstrapData,
+      bootstrapData?.products,
+      outOfStockData?.products,
+      offlineSnapshot?.products,
+      demoProducts,
+      categoryMap,
+      brandMap,
+      productLineMap,
+      productLineMapByCompound,
+    ]
+  );
 
-    let list: any[] = [];
-    if (hasBootstrapData || outOfStockData) {
-      const seen = new Set<string>();
-      const merged: any[] = [];
-      for (const p of [...backendInStock, ...backendOutOfStock]) {
-        const id = String(p.id || p._id || '');
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          merged.push(p);
-        }
-      }
-      list = merged;
-    } else if (offlineList.length > 0) {
-      list = offlineList;
-    } else {
-      list = demoList;
-    }
-
-    return list.map((p: any) => {
-      const plId = String(p.productLineId?._id || p.productLineId || p.productLine?._id || p.productLine?.id || '');
-      const brandId = String(p.brandId?._id || p.brandId || p.brand?._id || p.brand?.id || '');
-      const categoryId = String(p.categoryId?._id || p.categoryId || p.category?._id || p.category?.id || '');
-      const prodName = String(p.name || '').trim().toLowerCase();
-      const compoundKey = `${brandId}_${categoryId}_${prodName}`;
-
-      const plObj = (p.productLineId && typeof p.productLineId === 'object' ? p.productLineId : null)
-        || productLineMap.get(plId)
-        || productLineMapByCompound.get(compoundKey);
-      const lineImg = plObj?.imageUrl || (p.productLine && typeof p.productLine === 'object' && p.productLine.imageUrl) || '';
-
-      const catObj = categoryMap.get(categoryId);
-      const brandObj = brandMap.get(brandId);
-
-      return {
-        ...p,
-        id: String(p.id || p._id || ''),
-        brandId,
-        categoryId,
-        category: catObj || p.category,
-        brand: brandObj || p.brand,
-        productLineId: plId || plObj?.id || plObj?._id,
-        productLine: plObj || p.productLine,
-        productLineName: p.productLineName || plObj?.name || p.productLine?.name || '',
-        imageUrl: p.imageUrl || lineImg || '/assets/mattress/foam1.png',
-        code: p.code || `${brandObj?.code || p.brand?.code || 'MF'}-${catObj?.code || p.category?.code || 'CAT'}`.toUpperCase(),
-        name: p.name || 'Unnamed Product',
-        posDisplayName: p.posDisplayName || plObj?.posDisplayName || '',
-        status: p.status || 'ACTIVE',
-      };
-    }) as CatalogueProduct[];
-  }, [hasBootstrapData, bootstrapData?.products, outOfStockData, demoProducts, offlineSnapshot, productLineMap, productLineMapByCompound, categoryMap, brandMap]);
-
-  const variants: ProductVariant[] = useMemo(() => {
-    const backendInStock = bootstrapData?.variants || [];
-    const backendOutOfStock = outOfStockData?.variants || [];
-    const offlineList = offlineSnapshot?.variants || [];
-    const demoList = demoVariants || [];
-
-    let list: any[] = [];
-    if (hasBootstrapData || outOfStockData) {
-      const seen = new Set<string>();
-      const merged: any[] = [];
-      for (const v of [...backendInStock, ...backendOutOfStock]) {
-        const id = String(v.id || v._id || '');
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          merged.push(v);
-        }
-      }
-      list = merged;
-    } else if (offlineList.length > 0) {
-      list = offlineList;
-    } else {
-      list = demoList;
-    }
-
-    return list.map((v: any) => {
-      const pId = String(v.productId?._id || v.productId || v.product?._id || v.product?.id || '');
-      const bId = String(v.brandId?._id || v.brandId || v.brand?._id || v.brand?.id || '');
-      const cId = String(v.categoryId?._id || v.categoryId || v.category?._id || v.category?.id || '');
-      const sId = String(v.sizeId?._id || v.sizeId || v.size?._id || v.size?.id || '');
-      const tId = String(v.thicknessId?._id || v.thicknessId || v.thickness?._id || v.thickness?.id || '');
-      const retPrice = v.retailPrice || v.walkInPrice || 0;
-      return {
-        ...v,
-        id: String(v.id || v._id || ''),
-        sku: v.sku || '',
-        posDisplayName: v.posDisplayName || '',
-        productId: pId,
-        brandId: bId,
-        categoryId: cId,
-        sizeId: sId,
-        thicknessId: tId,
-        retailPrice: retPrice,
-        walkInPrice: v.walkInPrice || retPrice,
-        wholesalePrice: v.wholesalePrice || 0,
-        distributorPrice: v.distributorPrice || 0,
-        stock: v.stock ?? v.onHand ?? 0,
-        status: v.status || 'ACTIVE',
-      };
-    }) as ProductVariant[];
-  }, [hasBootstrapData, bootstrapData?.variants, outOfStockData, demoVariants, offlineSnapshot]);
+  const variants: ProductVariant[] = useMemo(
+    () =>
+      mergeProductVariants({
+        hasBootstrapData,
+        bootstrapVariants: bootstrapData?.variants,
+        outOfStockVariants: outOfStockData?.variants,
+        offlineVariants: offlineSnapshot?.variants,
+        demoVariants,
+      }),
+    [
+      hasBootstrapData,
+      bootstrapData?.variants,
+      outOfStockData?.variants,
+      offlineSnapshot?.variants,
+      demoVariants,
+    ]
+  );
 
   const isRetailAllowed = activeBranch?.settings?.allowRetailSales ?? true;
 
   const rawStock = useMemo(() => {
-    return bootstrapData?.inventoryBalances ?? offlineSnapshot?.inventoryBalances ?? demoInventoryBalances;
-  }, [bootstrapData?.inventoryBalances, offlineSnapshot, demoInventoryBalances]);
+    return (
+      bootstrapData?.inventoryBalances ??
+      offlineSnapshot?.inventoryBalances ??
+      demoInventoryBalances
+    );
+  }, [bootstrapData?.inventoryBalances, offlineSnapshot?.inventoryBalances, demoInventoryBalances]);
 
-  const inventoryBalances: InventoryBalance[] = useMemo(() => {
-    const list = Array.isArray(rawStock) ? rawStock : [];
-    return list.map((b: any) => {
-      const rawAvail = b.available !== undefined && b.available !== null ? Number(b.available) : Number(b.onHand || 0);
-      const av = Math.max(0, rawAvail);
-      return {
-        id: String(b.id || b._id || ''),
-        sku: b.sku || '',
-        branchId: String(b.branchId?._id || b.branchId?.id || b.branchId || ''),
-        stockLocationId: String(b.stockLocationId?._id || b.stockLocationId || 'LOC-FLOOR'),
-        productId: String(b.variant?.productId?._id || b.variant?.productId || b.productId || ''),
-        variantId: String(b.variantId?._id || b.variantId || b.variant?._id || b.variant?.id || b.sku || ''),
-        productName: b.variant?.productId?.name || b.productName || '',
-        brandName: b.variant?.productId?.brandId?.name || b.brandName || '',
-        categoryName: b.variant?.productId?.categoryId?.name || b.categoryName || '',
-        sizeLabel: b.variant?.sizeId?.displayLabel || b.sizeLabel || '',
-        thicknessInches: Number(b.variant?.thicknessId?.value || b.thicknessInches || 0),
-        onHand: Math.max(0, Number(b.onHand || 0)),
-        reserved: Number(b.reserved || 0),
-        available: av,
-        reorderLevel: Number(b.reorderLevel || 5),
-        stockStatus: (av > 0 ? 'IN_STOCK' : 'OUT_OF_STOCK') as any,
-        updatedAt: b.updatedAt || new Date().toISOString(),
-      };
-    });
-  }, [rawStock]);
+  const inventoryBalances: InventoryBalance[] = useMemo(
+    () => normalizeInventoryBalancesList(Array.isArray(rawStock) ? (rawStock as POSRawRecord[]) : []),
+    [rawStock]
+  );
 
   const rawHeld = isBackendMode
-    ? (Array.isArray(backendHeldSales) ? backendHeldSales : (backendHeldSales as any)?.data || [])
+    ? Array.isArray(backendHeldSales)
+      ? backendHeldSales
+      : ((backendHeldSales as { data?: HeldSale[] })?.data || [])
     : demoHeldSales;
   const heldSales: HeldSale[] = (Array.isArray(rawHeld) ? rawHeld : []) as HeldSale[];
 
-  const pendingQuantities = useMemo(() => {
-    const quantities = new Map<string, number>();
-    for (const { checkoutPayload } of pendingSales) {
-      const branchId = checkoutPayload.sourceBranchId || checkoutPayload.branchId;
-      if (branchId !== effectiveStockBranchId) continue;
-      for (const { sku, quantity } of checkoutPayload.items) {
-        quantities.set(sku, (quantities.get(sku) || 0) + quantity);
-      }
-    }
-    return quantities;
-  }, [pendingSales, effectiveStockBranchId]);
+  const pendingQuantities = useMemo(
+    () => computePendingQuantities(pendingSales, effectiveStockBranchId),
+    [pendingSales, effectiveStockBranchId]
+  );
 
   // Filtered inventory balances for effective stock branch
-  const branchBalances = useMemo(() => {
-    if (!effectiveStockBranchId) return inventoryBalances;
-    return inventoryBalances.filter((b) => b.branchId === effectiveStockBranchId).map((balance) => {
-      const pending = pendingQuantities.get(balance.sku) || 0;
-      if (!pending) return balance;
-      return {
-        ...balance,
-        onHand: Math.max(0, balance.onHand - pending),
-        available: Math.max(0, (balance.available ?? balance.onHand) - pending),
-      };
-    });
-  }, [inventoryBalances, effectiveStockBranchId, pendingQuantities]);
+  const branchBalances = useMemo(
+    () =>
+      computeBranchBalances({
+        inventoryBalances,
+        effectiveStockBranchId,
+        pendingQuantities,
+      }),
+    [inventoryBalances, effectiveStockBranchId, pendingQuantities]
+  );
 
   // Fast O(1) balance maps to eliminate O(N*M) lookup lag
   const { balanceByVariantId, balanceBySku } = useMemo(() => {
@@ -684,34 +597,17 @@ function POSContent() {
   }, [variants]);
 
   // Products associated with the effective stock branch
-  const branchProductIds = useMemo(() => {
-    const pIdSet = new Set<string>();
-
-    // 1. Products that have a recorded StockBalance in this branch
-    for (let i = 0; i < branchBalances.length; i++) {
-      const b = branchBalances[i];
-      if (b.productId) pIdSet.add(String(b.productId));
-      if (b.variantId) {
-        const v = variantById.get(b.variantId) || variantBySku.get(b.sku);
-        if (v && v.productId) pIdSet.add(String(v.productId));
-      }
-    }
-
-    // 2. All active catalogue products (master products or branch-owned products)
-    for (let i = 0; i < products.length; i++) {
-      const p = products[i];
-      if (!(p as any).branchId || !effectiveStockBranchId || String((p as any).branchId) === String(effectiveStockBranchId)) {
-        pIdSet.add(String(p.id));
-      }
-    }
-
-    // Fallback: If no products matched, show all products
-    if (pIdSet.size === 0) {
-      products.forEach((p) => pIdSet.add(String(p.id)));
-    }
-
-    return pIdSet;
-  }, [branchBalances, variants, products, effectiveStockBranchId]);
+  const branchProductIds = useMemo(
+    () =>
+      computeBranchProductIds({
+        branchBalances,
+        variantById,
+        variantBySku,
+        products,
+        effectiveStockBranchId,
+      }),
+    [branchBalances, variantById, variantBySku, products, effectiveStockBranchId]
+  );
 
   // Fast O(P) Brand Stock Map (sum of variant stock for each brand within this branch)
   const brandStockMap = useMemo(() => {
@@ -745,14 +641,28 @@ function POSContent() {
     return counts;
   }, [products, branchProductIds]);
 
-  // Auto-save snapshot to IndexedDB when live data is loaded online
+  // Guarded auto-save snapshot to IndexedDB: ONLY persists authoritative online bootstrap data,
+  // never overwrites IndexedDB customers with [] before customers resolve or during flaky offline boots.
   useEffect(() => {
-    if (brands.length > 0 && products.length > 0 && isOnline) {
-      saveMasterSnapshot({
+    if (
+      !shouldPersistMasterSnapshot({
+        isBackendMode,
+        isOnline,
+        hasBootstrapData,
+        brandsCount: brands.length,
+        productsCount: products.length,
+      })
+    ) {
+      return;
+    }
+
+    void saveMasterSnapshot(
+      {
         brands,
         categories,
         sizes,
         thicknesses,
+        productLines: rawProductLines as unknown as import('@/types').ProductLine[],
         products,
         variants,
         inventoryBalances,
@@ -760,9 +670,45 @@ function POSContent() {
         activeBranch,
         branches,
         lastUpdated: new Date().toISOString(),
-      });
+      },
+      {
+        authoritativeCustomers: !isBackendMode || isCustomersSuccess || (isBootstrapSuccess && Boolean(bootstrapData?.customers?.length)),
+        authoritativeBranches: !isBackendMode || (isBootstrapSuccess && branches.length > 0),
+      }
+    );
+  }, [
+    isBackendMode,
+    isOnline,
+    hasBootstrapData,
+    isBootstrapSuccess,
+    isCustomersSuccess,
+    bootstrapData?.customers,
+    brands,
+    categories,
+    sizes,
+    thicknesses,
+    rawProductLines,
+    products,
+    variants,
+    inventoryBalances,
+    masterCustomers,
+    activeBranch,
+    branches,
+  ]);
+
+  // Persist lightweight customers partition separately when customer warmup completes online
+  useEffect(() => {
+    if (isBackendMode && isOnline && isCustomersSuccess && masterCustomers.length > 0) {
+      void saveOfflineCustomersSnapshot(masterCustomers);
     }
-  }, [brands, categories, sizes, thicknesses, products, variants, inventoryBalances, masterCustomers, activeBranch, branches, isOnline]);
+  }, [isBackendMode, isOnline, isCustomersSuccess, masterCustomers]);
+
+  // Persist active branch selection cleanly so next offline boot opens on the exact branch
+  useEffect(() => {
+    if (offlineSnapshotLoaded && activeBranch && branches.length > 0) {
+      void saveOfflineBranchesSnapshot(branches, activeBranch);
+    }
+  }, [offlineSnapshotLoaded, activeBranch, branches]);
 
   // Selected Brand and Category States
   const [chosenBrandId, setChosenBrandId] = useState<string | null>(null);
@@ -770,7 +716,8 @@ function POSContent() {
   // Branch-scoped Brands: Only brands that have products or stock in this branch (or assigned to this branch)
   const branchBrands = useMemo(() => {
     const filtered = brands.filter((b) => {
-      if ((b as any).branchId && String((b as any).branchId) === String(effectiveStockBranchId)) {
+      const bAny = b as Brand & { branchId?: string };
+      if (bAny.branchId && String(bAny.branchId) === String(effectiveStockBranchId)) {
         return true;
       }
       const hasProducts = (brandProductCounts[b.id] || 0) > 0;
@@ -837,80 +784,115 @@ function POSContent() {
     if (isMounted) demoStorage.setItem(STORAGE_KEYS.POS_CART, cartItems);
   }, [cartItems, isMounted]);
 
-  // Pre-load existing invoice items and configuration when editing an invoice
+  const [discountAmount, setDiscountAmount] = useState<number>(0);
+  const [enteredAmountReceived, setEnteredAmountReceived] = useState<number | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
+
+  // Pre-load existing invoice items and configuration when editing an invoice (once per invoiceId)
+  const loadedEditInvoiceIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (backendEditingInvoice && editInvoiceId) {
+    if (!backendEditingInvoice || !editInvoiceId) return;
+    if (loadedEditInvoiceIdRef.current === editInvoiceId) return;
+    loadedEditInvoiceIdRef.current = editInvoiceId;
+
+    let active = true;
+    Promise.resolve().then(() => {
+      if (!active) return;
+      const invRecord = backendEditingInvoice as unknown as Record<string, unknown>;
       setEditingInvoice({
-        id: String(backendEditingInvoice.id || (backendEditingInvoice as any)._id),
+        id: String(backendEditingInvoice.id || invRecord._id || ''),
         invoiceNumber: backendEditingInvoice.invoiceNumber,
       });
 
       if (backendEditingInvoice.items && backendEditingInvoice.items.length > 0) {
-        const loadedItems: POSCartItem[] = backendEditingInvoice.items.map((it: any) => ({
-          variantId: String(it.variantId || it.sku),
-          productId: String(it.productId || it.variantId || it.sku),
-          productName: it.productName,
-          sku: it.sku,
-          brandName: it.brandName || 'Molty',
-          categoryName: it.categoryName || 'Foam',
-          quantity: it.quantity || 1,
-          unitPrice: it.unitPrice || 0,
-          discount: it.discount || 0,
-          lineTotal: it.lineTotal || (it.unitPrice || 0) * (it.quantity || 1),
-          sizeLabel: it.sizeLabel || '',
-          thicknessLabel: it.thicknessLabel || '',
-          availableStock: 999,
-          retailPrice: it.unitPrice,
-          wholesalePrice: it.unitPrice,
-          distributorPrice: it.unitPrice,
-        }));
+        const loadedItems: POSCartItem[] = backendEditingInvoice.items.map((rawIt) => {
+          const it = rawIt as unknown as Record<string, unknown>;
+          const qty = Number(it.quantity || 1);
+          const price = Number(it.unitPrice || 0);
+          return {
+            variantId: String(it.variantId || it.sku || ''),
+            productId: String(it.productId || it.variantId || it.sku || ''),
+            productName: String(it.productName || ''),
+            sku: String(it.sku || ''),
+            brandName: String(it.brandName || 'Molty'),
+            categoryName: String(it.categoryName || 'Foam'),
+            quantity: qty,
+            unitPrice: price,
+            discount: Number(it.discount || 0),
+            lineTotal: Number(it.lineTotal || price * qty),
+            sizeLabel: String(it.sizeLabel || ''),
+            thicknessLabel: String(it.thicknessLabel || ''),
+            availableStock: 999,
+            retailPrice: price,
+            wholesalePrice: price,
+            distributorPrice: price,
+          };
+        });
         setCartItems(loadedItems);
       }
 
       if (backendEditingInvoice.saleType) {
-        setSaleType(backendEditingInvoice.saleType as any);
+        setSaleType(backendEditingInvoice.saleType as SaleType);
       }
 
-      const invDiscount = (backendEditingInvoice as any).discount ?? (backendEditingInvoice as any).discountAmount ?? 0;
+      const invDiscount = Number(invRecord.discount ?? invRecord.discountAmount ?? 0);
       if (invDiscount > 0) {
         setDiscountAmount(invDiscount);
       }
 
       if (backendEditingInvoice.customerId) {
-        const custObj: any = typeof backendEditingInvoice.customerId === 'object'
-          ? backendEditingInvoice.customerId
-          : null;
+        const custObj =
+          typeof backendEditingInvoice.customerId === 'object'
+            ? (backendEditingInvoice.customerId as unknown as Record<string, unknown>)
+            : null;
         if (custObj) {
+          const outBal = Number(custObj.outstandingBalance || 0);
+          const credLim = Number(custObj.creditLimit || 0);
           setSelectedCustomer({
             id: String(custObj._id || custObj.id || backendEditingInvoice.customerId),
-            name: custObj.name || backendEditingInvoice.customerName,
-            phone: custObj.phone || backendEditingInvoice.customerPhone,
-            customerType: custObj.customerType || backendEditingInvoice.customerType,
-            outstandingBalance: custObj.outstandingBalance || 0,
-            creditLimit: custObj.creditLimit || 0,
-            creditEnabled: custObj.creditEnabled || true,
-          } as any);
+            code: String(custObj.code || ''),
+            name: String(custObj.name || backendEditingInvoice.customerName || ''),
+            phone: String(custObj.phone || backendEditingInvoice.customerPhone || ''),
+            customerType: (custObj.customerType || backendEditingInvoice.customerType || 'WALK_IN') as Customer['customerType'],
+            currentOutstanding: outBal,
+            creditLimit: credLim,
+            availableCredit: Math.max(0, credLim - outBal),
+            creditEnabled: Boolean(custObj.creditEnabled ?? true),
+            creditTerms: String(custObj.creditTerms || '30 Days Net Credit'),
+            defaultDueDays: Number(custObj.defaultDueDays || 30),
+            status: 'ACTIVE',
+            createdAt: '',
+            updatedAt: '',
+          });
         } else if (backendEditingInvoice.customerName) {
           setSelectedCustomer({
             id: String(backendEditingInvoice.customerId),
+            code: '',
             name: backendEditingInvoice.customerName,
             phone: backendEditingInvoice.customerPhone || '',
-            customerType: backendEditingInvoice.customerType || 'WALK_IN',
-            outstandingBalance: 0,
+            customerType: (backendEditingInvoice.customerType || 'WALK_IN') as Customer['customerType'],
+            currentOutstanding: 0,
             creditLimit: 50000,
+            availableCredit: 50000,
             creditEnabled: true,
-          } as any);
+            creditTerms: '30 Days Net Credit',
+            defaultDueDays: 30,
+            status: 'ACTIVE',
+            createdAt: '',
+            updatedAt: '',
+          });
         }
       }
-    }
-  }, [backendEditingInvoice, editInvoiceId]);
+    });
 
-  const [discountAmount, setDiscountAmount] = useState<number>(0);
-  const [enteredAmountReceived, setEnteredAmountReceived] = useState<number | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
+    return () => {
+      active = false;
+    };
+  }, [backendEditingInvoice, editInvoiceId]);
 
   // Modal States
   const [configModalProduct, setConfigModalProduct] = useState<CatalogueProduct | null>(null);
+  const [configSearchHint, setConfigSearchHint] = useState<string>('');
   const [completedInvoice, setCompletedInvoice] = useState<Invoice | null>(null);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
@@ -993,24 +975,20 @@ function POSContent() {
     return products.filter((p) => p.brandId === selectedBrandId && p.status === 'ACTIVE' && branchProductIds.has(String(p.id))).length;
   }, [products, selectedBrandId, branchProductIds]);
 
-  // Auto-reset category selection to ALL when switching brands, branches, or stockFilter if category becomes disabled
-  useEffect(() => {
-    if (selectedCategoryId !== 'ALL') {
-      const exists = branchCategories.some((c) => c.id === selectedCategoryId);
-      const stock = categoryStockMap[selectedCategoryId] ?? 0;
-      const isCategoryDisabled =
-        (stockFilter === 'IN_STOCK' && stock <= 0) ||
-        (stockFilter === 'OUT_OF_STOCK' && stock > 0);
+  // Derive effective category synchronously so switching brands/branches/stockFilter never triggers cascading effects
+  const effectiveCategoryId = useMemo(() => {
+    if (selectedCategoryId === 'ALL') return 'ALL';
+    const exists = branchCategories.some((c) => c.id === selectedCategoryId);
+    const stock = categoryStockMap[selectedCategoryId] ?? 0;
+    const isCategoryDisabled =
+      (stockFilter === 'IN_STOCK' && stock <= 0) ||
+      (stockFilter === 'OUT_OF_STOCK' && stock > 0);
+    return exists && !isCategoryDisabled ? selectedCategoryId : 'ALL';
+  }, [branchCategories, selectedCategoryId, stockFilter, categoryStockMap]);
 
-      if (!exists || isCategoryDisabled) {
-        setSelectedCategoryId('ALL');
-      }
-    }
-  }, [selectedBrandId, branchCategories, selectedCategoryId, stockFilter, categoryStockMap]);
-
-  // High-performance Offline Search Index (Precomputed O(1) in-memory lookup)
-  const productSearchStrings = useMemo(() => {
-    const map = new Map<string, string>();
+  // High-performance Offline Search Index (Precomputed O(P + V) once per catalogue update)
+  const productSearchDocs = useMemo(() => {
+    const map = new Map<string, PreparedSearchDocument>();
     for (let i = 0; i < products.length; i++) {
       const p = products[i];
       const pId = String(p.id);
@@ -1019,115 +997,97 @@ function POSContent() {
       const plName = p.productLineName || '';
 
       const pVars = variantsByProductId.get(pId) || [];
-      const varParts: string[] = [];
+      const variantPosNames: string[] = [];
+      const variantSkus: string[] = [];
+      const variantDimensions: string[] = [];
+
       for (let j = 0; j < pVars.length; j++) {
-        const v = pVars[j];
-        const vPos = (v as any).posDisplayName || '';
-        const vSku = v.sku || '';
+        const v = pVars[j] as ProductVariant & { posDisplayName?: string; sizeLabel?: string; thicknessLabel?: string };
+        if (v.posDisplayName) variantPosNames.push(v.posDisplayName);
+        if (v.sku) variantSkus.push(v.sku);
+
         const sz = sizeMap.get(String(v.sizeId));
         const th = thicknessMap.get(String(v.thicknessId));
-        const szLabel = sz?.displayLabel || (v as any).sizeLabel || '';
-        const thLabel = th ? `${th.value} ${th.displayLabel || ''}` : '';
-        varParts.push(`${vPos} ${vSku} ${szLabel} ${thLabel}`);
+        const szLabel = sz?.displayLabel || v.sizeLabel || '';
+        const thLabel = th ? `${th.value} ${th.displayLabel || ''}` : v.thicknessLabel || '';
+
+        const dimTokens = buildDimensionTokens(
+          szLabel,
+          thLabel,
+          sz?.length,
+          sz?.width,
+          th?.value
+        );
+        for (let k = 0; k < dimTokens.length; k++) {
+          variantDimensions.push(dimTokens[k]);
+        }
       }
 
-      const combined = [
-        p.name || '',
-        (p as any).posDisplayName || '',
-        p.code || '',
-        p.description || '',
-        cat?.name || '',
-        br?.name || '',
-        plName,
-        varParts.join(' '),
-      ].join(' ').toLowerCase();
-
-      // Normalize dimension spacing: "72 x 42" -> "72x42" and "72 * 42" -> "72x42"
-      const normalized = combined.replace(/(\d+)\s*[xX*×]\s*(\d+)/g, '$1x$2');
-      map.set(pId, `${combined} ${normalized}`);
+      map.set(
+        pId,
+        prepareSearchDocument({
+          posDisplayName: p.posDisplayName || '',
+          productLineName: plName,
+          productName: p.name || '',
+          sku: variantSkus.join(' '),
+          brandName: br?.name || '',
+          categoryName: cat?.name || '',
+          dimensions: variantDimensions,
+          extraTexts: [p.code || '', ...variantPosNames],
+        })
+      );
     }
     return map;
   }, [products, categoryMap, brandMap, variantsByProductId, sizeMap, thicknessMap]);
 
-  // Filter products strictly by Branch ownership, Brand, Category, and Debounced Offline Search
+  // Filter products strictly by Branch ownership; when searching, scan across ALL brands & categories
+  const hasActiveSearch = debouncedSearchQuery.trim().length > 0;
+
   const filteredProducts = useMemo(() => {
     if (!Array.isArray(products)) return [];
-    const query = debouncedSearchQuery.toLowerCase().trim();
-    const normalizedQuery = query.replace(/(\d+)\s*[xX*×]\s*(\d+)/g, '$1x$2');
-    const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+    const parsedQuery = parseSearchQuery(debouncedSearchQuery);
+    const isSearching = parsedQuery.tokens.length > 0;
 
-    const matched = products.filter((p) => {
-      if (p.status !== 'ACTIVE') return false;
-      // Strict branch isolation: Only show products belonging to or stocked in this branch!
-      if (!branchProductIds.has(String(p.id))) return false;
-      if (p.brandId !== selectedBrandId) return false;
-      if (selectedCategoryId !== 'ALL' && p.categoryId !== selectedCategoryId) return false;
+    if (!isSearching) {
+      return products.filter((p) => {
+        if (p.status !== 'ACTIVE') return false;
+        if (!branchProductIds.has(String(p.id))) return false;
+        if (p.brandId !== selectedBrandId) return false;
+        if (effectiveCategoryId !== 'ALL' && p.categoryId !== effectiveCategoryId) return false;
+        return true;
+      });
+    }
 
-      if (tokens.length > 0) {
-        const doc = productSearchStrings.get(String(p.id)) || '';
-        const matchesAll = tokens.every((token) => doc.includes(token));
-        if (!matchesAll) return false;
-      }
-      return true;
-    });
+    const scored: Array<{ product: CatalogueProduct; score: number }> = [];
+    for (let i = 0; i < products.length; i++) {
+      const p = products[i];
+      if (p.status !== 'ACTIVE') continue;
+      if (!branchProductIds.has(String(p.id))) continue;
 
-    if (tokens.length === 0) return matched;
+      const doc = productSearchDocs.get(String(p.id));
+      if (!doc) continue;
 
-    // High-Performance Priority Relevance Sorting: posDisplayName (1st), productLineName (2nd)
-    return matched.sort((a, b) => {
-      const aPos = (a.posDisplayName || '').toLowerCase();
-      const bPos = (b.posDisplayName || '').toLowerCase();
-      const aPl = (a.productLineName || '').toLowerCase();
-      const bPl = (b.productLineName || '').toLowerCase();
+      const score = scoreSearchDocument(doc, parsedQuery);
+      if (score === null) continue;
 
-      let aScore = 0;
-      let bScore = 0;
+      // Slight tie-breaker boost for currently selected brand/category without hiding other brands
+      const contextBonus =
+        (p.brandId === selectedBrandId ? 25 : 0) +
+        (effectiveCategoryId !== 'ALL' && p.categoryId === effectiveCategoryId ? 15 : 0);
 
-      if (aPos) {
-        if (aPos === normalizedQuery) aScore += 3000;
-        else if (aPos.startsWith(normalizedQuery)) aScore += 2000;
-        else if (aPos.includes(normalizedQuery)) aScore += 1500;
+      scored.push({ product: p, score: score + contextBonus });
+    }
 
-        for (let t = 0; t < tokens.length; t++) {
-          if (aPos.startsWith(tokens[t])) aScore += 400;
-          else if (aPos.includes(tokens[t])) aScore += 250;
-        }
-      }
-      if (bPos) {
-        if (bPos === normalizedQuery) bScore += 3000;
-        else if (bPos.startsWith(normalizedQuery)) bScore += 2000;
-        else if (bPos.includes(normalizedQuery)) bScore += 1500;
-
-        for (let t = 0; t < tokens.length; t++) {
-          if (bPos.startsWith(tokens[t])) bScore += 400;
-          else if (bPos.includes(tokens[t])) bScore += 250;
-        }
-      }
-
-      if (aPl) {
-        if (aPl === normalizedQuery) aScore += 1800;
-        else if (aPl.startsWith(normalizedQuery)) aScore += 1200;
-        else if (aPl.includes(normalizedQuery)) aScore += 900;
-
-        for (let t = 0; t < tokens.length; t++) {
-          if (aPl.startsWith(tokens[t])) aScore += 250;
-          else if (aPl.includes(tokens[t])) aScore += 150;
-        }
-      }
-      if (bPl) {
-        if (bPl === normalizedQuery) bScore += 1800;
-        else if (bPl.startsWith(normalizedQuery)) bScore += 1200;
-        else if (bPl.includes(normalizedQuery)) bScore += 900;
-
-        for (let t = 0; t < tokens.length; t++) {
-          if (bPl.startsWith(tokens[t])) bScore += 250;
-          else if (bPl.includes(tokens[t])) bScore += 150;
-        }
-      }
-
-      return bScore - aScore;
-    });
-  }, [products, branchProductIds, selectedBrandId, selectedCategoryId, debouncedSearchQuery, productSearchStrings]);
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((entry) => entry.product);
+  }, [
+    products,
+    branchProductIds,
+    selectedBrandId,
+    effectiveCategoryId,
+    debouncedSearchQuery,
+    productSearchDocs,
+  ]);
 
   // Cart Calculations
   const subtotal = useMemo(() => {
@@ -1278,21 +1238,45 @@ function POSContent() {
   // Complete Sale (F5) Handler - Validates and Opens Payment Popup Modal
   const handleCompleteSale = () => {
     if (!activeBranch) {
-      alert('Error: Please select an active branch.');
+      setToast({
+        id: Date.now().toString(),
+        type: 'error',
+        title: 'Branch Required',
+        message: 'Please select an active branch before completing a sale.',
+        duration: 3500,
+      });
       return;
     }
     if (!isRetailAllowed) {
-      alert(`Retail sales are disabled for branch "${activeBranch.name}".`);
+      setToast({
+        id: Date.now().toString(),
+        type: 'error',
+        title: 'Retail Sales Disabled',
+        message: `Retail sales are disabled for branch "${activeBranch.name}".`,
+        duration: 3500,
+      });
       return;
     }
     if (cartItems.length === 0) {
-      alert('Cart is empty. Add products before completing sale.');
+      setToast({
+        id: Date.now().toString(),
+        type: 'info',
+        title: 'Empty Cart',
+        message: 'Add products to the cart before completing a sale.',
+        duration: 3000,
+      });
       return;
     }
 
     // Missing price check
     if (cartItems.some((i) => i.unitPrice <= 0)) {
-      alert(`One or more items do not have a valid price for the ${saleType} tier.`);
+      setToast({
+        id: Date.now().toString(),
+        type: 'error',
+        title: 'Invalid Price',
+        message: `One or more items do not have a valid price for the ${saleType} tier.`,
+        duration: 3500,
+      });
       return;
     }
 
@@ -1352,15 +1336,15 @@ function POSContent() {
     const effectiveIso = effectiveTimestamp.toISOString();
 
     const checkoutPayload: POSCheckoutInput = {
-      branchId: activeBranch?.id || (activeBranch as any)?._id || 'MAIN',
+      branchId: activeBranch?.id || (activeBranch as (Branch & { _id?: string }) | null)?._id || 'MAIN',
       sourceBranchId: isCrossBranch ? effectiveStockBranchId : undefined,
-      customerId: selectedCustomer?.id || (selectedCustomer as any)?._id,
+      customerId: selectedCustomer?.id || (selectedCustomer as (Customer & { _id?: string }) | null)?._id,
       customerName: customerDisplayName,
       customerPhone: customerDisplayPhone || undefined,
       customerType: selectedCustomer?.customerType || (saleType === 'WALK_IN' ? 'WALK_IN' : saleType),
       saleType,
       paymentArrangement: submitData.paymentArrangement,
-      paymentMethod: submitData.paymentMethod as any,
+      paymentMethod: submitData.paymentMethod,
       discountAmount: finalDiscount,
       amountReceived: effectivePaid,
       cashReceived: effectivePaid,
@@ -1387,7 +1371,7 @@ function POSContent() {
       sourceBranchId: isCrossBranch ? effectiveStockBranchId : undefined,
       sourceBranchName: sourceBranchObj?.name,
       isInterBranch: isCrossBranch,
-      customerType: (selectedCustomer?.customerType || (saleType === 'WALK_IN' ? 'WALK_IN' : saleType)) as any,
+      customerType: (selectedCustomer?.customerType || (saleType === 'WALK_IN' ? 'WALK_IN' : saleType)) as Customer['customerType'],
       customerName: customerDisplayName,
       customerPhone: customerDisplayPhone,
       grossAmount: subtotal,
@@ -1402,8 +1386,8 @@ function POSContent() {
       amountDue: outstanding,
       changeAmount,
       paymentStatus: outstanding <= 0 ? 'PAID' : effectivePaid > 0 ? 'PARTIAL' : 'UNPAID',
-      paymentMethod: submitData.paymentMethod as any,
-      status: 'COMPLETED' as any,
+      paymentMethod: submitData.paymentMethod,
+      status: 'COMPLETED',
       date: effectiveIso,
       createdAt: effectiveIso,
       salesPerson: currentUser?.name || 'Cashier',
@@ -1413,7 +1397,7 @@ function POSContent() {
         sku: it.sku,
         quantity: it.quantity,
         unitPrice: it.unitPrice,
-        discount: (it as any).discount || 0,
+        discount: (it as POSCartItem & { discount?: number }).discount || 0,
         total: it.unitPrice * it.quantity,
         lineTotal: it.unitPrice * it.quantity,
         sizeLabel: isPillowCategory(it.categoryName) ? '' : it.sizeLabel || '',
@@ -1432,12 +1416,19 @@ function POSContent() {
         retryCount: 0,
         createdAt: new Date().toISOString(),
       });
-    } catch (saveError: any) {
+    } catch (saveError: unknown) {
       // Requirement 8: If local save fails, do not complete or print. Display error and preserve cart.
       console.error('Critical: Local sale save failed:', saveError);
       isCheckoutLockRef.current = false;
       setIsLocalCheckingOut(false);
-      alert(`Local Save Failed: ${saveError?.message || 'Storage error'}. Sale has not been completed. Cart preserved.`);
+      const errMsg = saveError instanceof Error ? saveError.message : 'Storage error';
+      setToast({
+        id: Date.now().toString(),
+        type: 'error',
+        title: 'Local Save Failed',
+        message: `${errMsg}. Sale has not been completed; your cart is preserved.`,
+        duration: 5000,
+      });
       return;
     }
 
@@ -1500,8 +1491,8 @@ function POSContent() {
     try {
       if (isBackendMode) {
         await holdSaleBackendMutation({
-          branchId: activeBranch.id || (activeBranch as any)._id,
-          customerId: selectedCustomer?.id || (selectedCustomer as any)?._id,
+          branchId: activeBranch.id || (activeBranch as Branch & { _id?: string })._id,
+          customerId: selectedCustomer?.id || (selectedCustomer as (Customer & { _id?: string }) | null)?._id,
           customerName: selectedCustomer ? selectedCustomer.name : 'Walk-in Customer',
           customerPhone: selectedCustomer?.phone,
           saleType,
@@ -1525,7 +1516,13 @@ function POSContent() {
         }).unwrap();
 
         handleResetSale();
-        alert('Sale has been put on hold successfully. You can resume it anytime (F3).');
+        setToast({
+          id: Date.now().toString(),
+          type: 'success',
+          title: 'Sale Placed on Hold',
+          message: 'You can resume this sale anytime using F3.',
+          duration: 3000,
+        });
         return;
       }
 
@@ -1544,27 +1541,36 @@ function POSContent() {
       }).unwrap();
 
       handleResetSale();
-      alert('Sale has been put on hold successfully. You can resume it anytime (F3).');
-    } catch (err: any) {
-      const errorMsg =
-        err?.data?.message ||
-        err?.error ||
-        (err as Error).message ||
-        'Failed to hold sale';
-      alert(`Failed to hold sale: ${errorMsg}`);
+      setToast({
+        id: Date.now().toString(),
+        type: 'success',
+        title: 'Sale Placed on Hold',
+        message: 'You can resume this sale anytime using F3.',
+        duration: 3000,
+      });
+    } catch (err: unknown) {
+      const e = err as { data?: { message?: string }; error?: string; message?: string };
+      const errorMsg = e?.data?.message || e?.error || e?.message || 'Failed to hold sale';
+      setToast({
+        id: Date.now().toString(),
+        type: 'error',
+        title: 'Failed to Hold Sale',
+        message: errorMsg,
+        duration: 4000,
+      });
     }
   };
 
   // Resume Held Sale Handler
   const handleResumeSale = (heldSale: HeldSale) => {
-    const restoredItems = (heldSale.items || []).map((it: any, idx: number) => ({
+    const restoredItems = (heldSale.items || []).map((it, idx: number) => ({
       ...it,
       variantId: it.variantId || it.sku || it.productId || `item-${Date.now()}-${idx}`,
       availableStock: it.availableStock ?? 9999,
     }));
     setCartItems(restoredItems);
     setDiscountAmount(heldSale.discountAmount || 0);
-    const saleId = (heldSale as any)._id || heldSale.id;
+    const saleId = (heldSale as HeldSale & { _id?: string })._id || heldSale.id;
     if (isBackendMode) {
       deleteHeldSaleBackendMutation(saleId);
     } else {
@@ -1587,6 +1593,8 @@ function POSContent() {
     handleHoldSale,
     handleCompleteSale,
     completedInvoice,
+    activeBranch,
+    cashierName: currentUser?.name || 'Cashier',
     cartItems,
     isCheckingOut,
     router,
@@ -1605,6 +1613,8 @@ function POSContent() {
       handleHoldSale,
       handleCompleteSale,
       completedInvoice,
+      activeBranch,
+      cashierName: currentUser?.name || 'Cashier',
       cartItems,
       isCheckingOut,
       router,
@@ -1689,7 +1699,7 @@ function POSContent() {
       if (e.key === 'F6') {
         e.preventDefault();
         if (handlers.completedInvoice) {
-          printThermalReceipt(handlers.completedInvoice, activeBranch, currentUser?.name || 'Cashier');
+          printThermalReceipt(handlers.completedInvoice, handlers.activeBranch, handlers.cashierName);
         }
         return;
       }
@@ -1706,23 +1716,27 @@ function POSContent() {
     setIsRefreshing(true);
     try {
       if (isBackendMode) {
-        const response = await fetch(`${POS_API_BASE_URL}/pos/bootstrap?refresh=1`, {
-          credentials: 'include',
-          cache: 'no-store',
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!response.ok) throw new Error('POS bootstrap refresh failed');
+        dispatch(
+          posApi.util.invalidateTags(['POSCatalogue', 'Customer', 'HeldSale', 'POSAvailability'])
+        );
+        if (
+          typeof navigator !== 'undefined' &&
+          'serviceWorker' in navigator &&
+          navigator.serviceWorker.controller
+        ) {
+          navigator.serviceWorker.controller.postMessage({ type: 'CACHE_POS_SHELL' });
+        }
+      } else {
+        await Promise.all([refetchDemoProducts(), refetchDemoVariants(), refetchDemoInventory()]);
       }
-      if (isCheckoutLockRef.current || handlersRef.current.isCheckingOut) {
-        setIsRefreshing(false);
-        return;
-      }
-      if (!demoStorage.setItem(STORAGE_KEYS.POS_CART, handlersRef.current.cartItems)) {
-        throw new Error('Could not save cart');
-      }
-      window.location.reload();
+      setToast({
+        id: Date.now().toString(),
+        type: 'success',
+        title: 'Catalogue Synced',
+        message: 'POS products, stock balances, and customers are up to date.',
+        duration: 2500,
+      });
     } catch {
-      setIsRefreshing(false);
       setToast({
         id: Date.now().toString(),
         type: 'error',
@@ -1730,6 +1744,8 @@ function POSContent() {
         message: 'Could not load the latest POS data. Try again.',
         duration: 3500,
       });
+    } finally {
+      setIsRefreshing(false);
     }
   };
 
@@ -1771,15 +1787,8 @@ function POSContent() {
     setSelectedCategoryId('ALL');
   }, []);
 
-  if (!isMounted) {
-    return (
-      <div className="h-screen w-screen bg-slate-900 flex items-center justify-center font-sans text-white text-sm select-none">
-        <div className="flex flex-col items-center gap-3">
-          <div className="w-9 h-9 border-3 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-slate-300 text-xs font-semibold tracking-wide">Loading Unified POS Terminal...</p>
-        </div>
-      </div>
-    );
+  if (!isMounted || (isBackendMode && !hasBootstrapData && !offlineSnapshotLoaded)) {
+    return <POSLoadingSkeleton />;
   }
 
   return (
@@ -1885,7 +1894,7 @@ function POSContent() {
             {/* Left: Category Sidebar Card */}
             <CategorySidebar
               categories={branchCategories}
-              selectedCategoryId={selectedCategoryId}
+              selectedCategoryId={effectiveCategoryId}
               onSelectCategory={setSelectedCategoryId}
               categoryProductCounts={categoryProductCounts}
               categoryStockMap={categoryStockMap}
@@ -1901,11 +1910,14 @@ function POSContent() {
 
             {/* Center: Products Grid Card */}
             <ProductGrid
-              brandName={currentBrand?.name || 'Products'}
+              brandName={hasActiveSearch ? 'All Brands Search' : (currentBrand?.name || 'Products')}
               products={filteredProducts}
               variantsByProductId={variantsByProductId}
               variantStockMap={variantStockMap}
-              onSelectProduct={(product) => setConfigModalProduct(product)}
+              onSelectProduct={(product) => {
+                setConfigSearchHint('');
+                setConfigModalProduct(product);
+              }}
               selectedProductId={configModalProduct?.id}
               saleType={saleType}
               sizes={sizes}
@@ -1982,180 +1994,210 @@ function POSContent() {
         pendingOfflineCount={pendingCount}
       />
 
-      {/* 5. Product Configuration Popup Modal */}
-      <ProductConfigModal
-        isOpen={!!configModalProduct}
-        onClose={() => setConfigModalProduct(null)}
-        product={configModalProduct}
-        brandName={currentBrand?.name || ''}
-        categoryName={
-          categoryMap.get(String(configModalProduct?.categoryId))?.name || configModalProduct?.category?.name || 'Foam'
-        }
-        variants={configModalProduct ? variantsByProductId.get(String(configModalProduct.id)) || [] : []}
-        sizes={sizes}
-        thicknesses={thicknesses}
-        inventoryBalances={branchBalances}
-        onAddToCart={handleAddToCart}
-        existingCartQuantity={
-          configModalProduct
-            ? cartItems
-              .filter((item) => item.productId === configModalProduct.id)
-              .reduce((s, it) => s + it.quantity, 0)
-            : 0
-        }
-        saleType={saleType}
-        variantStockMap={variantStockMap}
-        searchQuery={searchQuery}
-      />
+      {/* 5. Product Configuration Popup Modal (Lazy-loaded & conditionally mounted) */}
+      {configModalProduct && (
+        <ProductConfigModal
+          key={configModalProduct.id}
+          isOpen
+          onClose={() => {
+            setConfigModalProduct(null);
+            setConfigSearchHint('');
+          }}
+          product={configModalProduct}
+          brandName={
+            brandMap.get(String(configModalProduct.brandId))?.name ||
+            currentBrand?.name ||
+            ''
+          }
+          categoryName={
+            categoryMap.get(String(configModalProduct.categoryId))?.name ||
+            configModalProduct.category?.name ||
+            'Foam'
+          }
+          variants={variantsByProductId.get(String(configModalProduct.id)) || []}
+          sizes={sizes}
+          thicknesses={thicknesses}
+          inventoryBalances={branchBalances}
+          onAddToCart={handleAddToCart}
+          existingCartQuantity={cartItems
+            .filter((item) => item.productId === configModalProduct.id)
+            .reduce((s, it) => s + it.quantity, 0)}
+          saleType={saleType}
+          variantStockMap={variantStockMap}
+          searchQuery={configSearchHint || searchQuery}
+        />
+      )}
 
-      {/* Quick Product Search Modal (Image 1 & 2 Sanitary Style) */}
-      <POSProductSearchModal
-        isOpen={isSearchModalOpen}
-        onClose={() => setIsSearchModalOpen(false)}
-        products={products}
-        variantsByProductId={variantsByProductId}
-        categories={categories}
-        brands={brands}
-        sizes={sizes}
-        thicknesses={thicknesses}
-        variantStockMap={variantStockMap}
-        onAddToCart={handleAddToCart}
-        onSelectProduct={(product) => {
-          setIsSearchModalOpen(false);
-          setConfigModalProduct(product);
-        }}
-        saleType={saleType}
-      />
+      {/* Quick Product Search Modal */}
+      {isSearchModalOpen && (
+        <POSProductSearchModal
+          isOpen
+          onClose={() => setIsSearchModalOpen(false)}
+          products={products}
+          variantsByProductId={variantsByProductId}
+          categories={categories}
+          brands={brands}
+          sizes={sizes}
+          thicknesses={thicknesses}
+          variantStockMap={variantStockMap}
+          onAddToCart={handleAddToCart}
+          onSelectProduct={(product, matchedQuery) => {
+            setIsSearchModalOpen(false);
+            setConfigSearchHint(matchedQuery || '');
+            setConfigModalProduct(product);
+          }}
+          saleType={saleType}
+        />
+      )}
 
       {/* 6. Flow 07 Reprice Confirmation Modal */}
-      <RepriceConfirmModal
-        isOpen={isRepriceModalOpen}
-        onClose={() => {
-          setIsRepriceModalOpen(false);
-          setPendingSaleType(null);
-        }}
-        onConfirm={handleConfirmReprice}
-        currentSaleType={saleType}
-        targetSaleType={pendingSaleType || 'WALK_IN'}
-        itemCount={cartItems.length}
-      />
+      {isRepriceModalOpen && (
+        <RepriceConfirmModal
+          isOpen
+          onClose={() => {
+            setIsRepriceModalOpen(false);
+            setPendingSaleType(null);
+          }}
+          onConfirm={handleConfirmReprice}
+          currentSaleType={saleType}
+          targetSaleType={pendingSaleType || 'WALK_IN'}
+          itemCount={cartItems.length}
+        />
+      )}
 
       {/* 7. Flow 07 Customer Selection & Creation Modal */}
-      <POSCustomerModal
-        isOpen={isCustomerModalOpen}
-        onClose={() => setIsCustomerModalOpen(false)}
-        selectedCustomerId={selectedCustomer?.id}
-        onSelectCustomer={handleSelectCustomer}
-        branchId={activeBranch?.id}
-        initialCustomers={masterCustomers}
-        recommendedType={
-          saleType === 'WHOLESALE'
-            ? 'WHOLESALE'
-            : saleType === 'DISTRIBUTOR'
-              ? 'DISTRIBUTOR'
-              : 'WALK_IN'
-        }
-      />
+      {isCustomerModalOpen && (
+        <POSCustomerModal
+          isOpen
+          onClose={() => setIsCustomerModalOpen(false)}
+          selectedCustomerId={selectedCustomer?.id}
+          onSelectCustomer={handleSelectCustomer}
+          branchId={effectiveStockBranchId}
+          initialCustomers={masterCustomers}
+          recommendedType={
+            saleType === 'WHOLESALE'
+              ? 'WHOLESALE'
+              : saleType === 'DISTRIBUTOR'
+                ? 'DISTRIBUTOR'
+                : 'WALK_IN'
+          }
+        />
+      )}
 
       {/* 8. Flow Checkout Payment Popup Modal */}
-      <PaymentCheckoutModal
-        isOpen={isPaymentModalOpen}
-        onClose={() => setIsPaymentModalOpen(false)}
-        subtotal={subtotal}
-        discountAmount={discountAmount}
-        totalAmount={grandTotal}
-        saleType={saleType}
-        selectedCustomer={selectedCustomer}
-        onOpenCustomerModal={() => {
-          setIsPaymentModalOpen(false);
-          setIsCustomerModalOpen(true);
-        }}
-        onClearCustomer={() => setSelectedCustomer(null)}
-        onConfirmSale={handleConfirmCheckout}
-        isProcessing={isCheckingOut}
-      />
+      {isPaymentModalOpen && (
+        <PaymentCheckoutModal
+          key={`pay-${grandTotal}-${selectedCustomer?.id || 'walkin'}`}
+          isOpen
+          onClose={() => setIsPaymentModalOpen(false)}
+          subtotal={subtotal}
+          discountAmount={discountAmount}
+          totalAmount={grandTotal}
+          saleType={saleType}
+          selectedCustomer={selectedCustomer}
+          onOpenCustomerModal={() => {
+            setIsPaymentModalOpen(false);
+            setIsCustomerModalOpen(true);
+          }}
+          onClearCustomer={() => setSelectedCustomer(null)}
+          onConfirmSale={handleConfirmCheckout}
+          isProcessing={isCheckingOut}
+        />
+      )}
 
       {/* 9. Sale Success & Printable Receipt Modal */}
-      <InvoiceReceiptModal
-        isOpen={isReceiptModalOpen}
-        onClose={() => setIsReceiptModalOpen(false)}
-        invoice={completedInvoice}
-        branch={activeBranch}
-        cashierName={currentUser?.name || 'Admin'}
-        onStartNewSale={() => {
-          setIsReceiptModalOpen(false);
-          handleResetSale();
-        }}
-      />
+      {isReceiptModalOpen && (
+        <InvoiceReceiptModal
+          isOpen
+          onClose={() => setIsReceiptModalOpen(false)}
+          invoice={completedInvoice}
+          branch={activeBranch}
+          cashierName={currentUser?.name || 'Admin'}
+          onStartNewSale={() => {
+            setIsReceiptModalOpen(false);
+            handleResetSale();
+          }}
+        />
+      )}
 
       {/* 9. Held Sales Management Modal */}
-      <HeldSalesModal
-        isOpen={isHeldSalesModalOpen}
-        onClose={() => setIsHeldSalesModalOpen(false)}
-        heldSales={heldSales}
-        onResumeSale={handleResumeSale}
-        onDeleteHeldSale={(id) => deleteHeldSaleMutation(id)}
-      />
+      {isHeldSalesModalOpen && (
+        <HeldSalesModal
+          isOpen
+          onClose={() => setIsHeldSalesModalOpen(false)}
+          heldSales={heldSales}
+          onResumeSale={handleResumeSale}
+          onDeleteHeldSale={(id) => deleteHeldSaleMutation(id)}
+        />
+      )}
 
       {/* 9b. Pending Offline Sales Inspection Modal */}
-      <PendingOfflineSalesModal
-        isOpen={isOfflineSalesModalOpen}
-        onClose={() => setIsOfflineSalesModalOpen(false)}
-        pendingSales={pendingSales}
-        isSyncing={isSyncing}
-        onSyncNow={async () => {
-          await triggerSync();
-          setIsOfflineSalesModalOpen(false);
-        }}
-      />
+      {isOfflineSalesModalOpen && (
+        <PendingOfflineSalesModal
+          isOpen
+          onClose={() => setIsOfflineSalesModalOpen(false)}
+          pendingSales={pendingSales}
+          isSyncing={isSyncing}
+          onSyncNow={async () => {
+            await triggerSync();
+            setIsOfflineSalesModalOpen(false);
+          }}
+        />
+      )}
 
       {/* 10. POS Settings Modal */}
-      <POSSettingsModal
-        isOpen={isSettingsModalOpen}
-        onClose={() => setIsSettingsModalOpen(false)}
-        settings={
-          posSettings || {
-            selectedBranchId: activeBranch?.id || '',
-            branchId: activeBranch?.id || '',
-            cashierName: currentUser?.name || 'Cashier',
-            shiftName: 'Morning',
-            receiptFormat: 'THERMAL_80MM' as const,
-            autoPrint: true,
-            showThumbnails: true,
-            taxRatePercent: 0,
+      {isSettingsModalOpen && (
+        <POSSettingsModal
+          isOpen
+          onClose={() => setIsSettingsModalOpen(false)}
+          settings={
+            posSettings || {
+              selectedBranchId: activeBranch?.id || '',
+              branchId: activeBranch?.id || '',
+              cashierName: currentUser?.name || 'Cashier',
+              shiftName: 'Morning',
+              receiptFormat: 'THERMAL_80MM' as const,
+              autoPrint: true,
+              showThumbnails: true,
+              taxRatePercent: 0,
+            }
           }
-        }
-        branches={branches}
-        isSuperAdmin={isSuperAdmin}
-        onSave={(updated) => {
-          if (posSettings) {
-            updateSettings(updated);
-          }
-          if (updated.selectedBranchId) {
-            setSelectedStockBranchId(updated.selectedBranchId);
-          }
-        }}
-      />
+          branches={branches}
+          isSuperAdmin={isSuperAdmin}
+          onSave={(updated) => {
+            if (posSettings) {
+              updateSettings(updated);
+            }
+            if (updated.selectedBranchId) {
+              setSelectedStockBranchId(updated.selectedBranchId);
+            }
+          }}
+        />
+      )}
 
       {/* 11. New Sale Confirmation Modal */}
-      <NewSaleConfirmModal
-        isOpen={isNewSaleConfirmOpen}
-        onClose={() => setIsNewSaleConfirmOpen(false)}
-        onHoldAndStartNew={async () => {
-          setIsNewSaleConfirmOpen(false);
-          await handleHoldSale();
-        }}
-        onDiscardAndStartNew={() => {
-          setIsNewSaleConfirmOpen(false);
-          handleResetSale();
-        }}
-      />
+      {isNewSaleConfirmOpen && (
+        <NewSaleConfirmModal
+          isOpen
+          onClose={() => setIsNewSaleConfirmOpen(false)}
+          onHoldAndStartNew={async () => {
+            setIsNewSaleConfirmOpen(false);
+            await handleHoldSale();
+          }}
+          onDiscardAndStartNew={() => {
+            setIsNewSaleConfirmOpen(false);
+            handleResetSale();
+          }}
+        />
+      )}
 
       {/* 12. Main ERP Navigation Drawer Sidebar */}
-      <Sidebar
-        isMobileOpen={isNavSidebarOpen}
-        onMobileClose={() => setIsNavSidebarOpen(false)}
-      />
+      {isNavSidebarOpen && (
+        <Sidebar
+          isMobileOpen={isNavSidebarOpen}
+          onMobileClose={() => setIsNavSidebarOpen(false)}
+        />
+      )}
 
       {/* 13. Transient Notifications / Toasts */}
       <Toast toast={toast} onClose={() => setToast(null)} />

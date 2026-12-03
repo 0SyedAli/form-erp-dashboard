@@ -162,3 +162,65 @@
     margin: 0mm !important;
   }
 }
+
+/* Global Offline Countdown Top-Layer Dialog */
+dialog.offline-countdown-dialog {
+  margin: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  max-width: 100vw;
+  max-height: 100vh;
+  overflow: visible;
+}
+
+dialog.offline-countdown-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.offline-countdown-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+@keyframes offline-radar-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes offline-ring-drain {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: var(--ring-circumference, 716);
+  }
+}
+
+.offline-radar-sweep {
+  background: conic-gradient(
+    from 0deg,
+    rgba(245, 158, 11, 0.28) 0deg,
+    rgba(255, 255, 255, 0.12) 48deg,
+    transparent 95deg,
+    transparent 360deg
+  );
+  animation: offline-radar-sweep 1s linear infinite;
+}
+
+.offline-ring-drain {
+  animation: offline-ring-drain 5s linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .offline-radar-sweep {
+    animation: none;
+  }
+}

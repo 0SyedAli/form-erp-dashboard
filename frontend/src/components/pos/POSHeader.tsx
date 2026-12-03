@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React from 'react';
+import { useIsHydrated } from '@/lib/offline/posOfflineSync';
 import Link from 'next/link';
 import {
   Menu,
@@ -54,7 +55,6 @@ export default function POSHeader({
   branches = [],
   selectedStockBranchId,
   onStockBranchChange,
-  isSuperAdmin = false,
   saleType = 'WALK_IN',
   onChangeSaleType,
   isOnline = true,
@@ -66,14 +66,9 @@ export default function POSHeader({
   isRefreshing,
   refreshDisabled,
 }: POSHeaderProps) {
-  const [isMounted, setIsMounted] = useState(false);
-
-  useEffect(() => {
-    setIsMounted(true);
-  }, []);
+  const isMounted = useIsHydrated();
 
   const displayOnline = isMounted ? isOnline : true;
-  const targetDashboardHref = isSuperAdmin ? '/admin/dashboard' : '/branch/dashboard';
 
   return (
     <header className="bg-white border-b border-slate-200/90 px-4 py-2 flex items-center justify-between gap-4 select-none shrink-0 shadow-xs">
@@ -248,11 +243,10 @@ export default function POSHeader({
                 <select
                   value={selectedStockBranchId || activeBranch?.id || ''}
                   onChange={(e) => onStockBranchChange(e.target.value)}
-                  className={`text-xs font-bold rounded-lg px-2 py-1 cursor-pointer focus:ring-1 focus:ring-blue-500 focus:outline-hidden transition-colors ${
-                    selectedStockBranchId && selectedStockBranchId !== activeBranch?.id
-                      ? 'bg-amber-100 text-amber-900 border border-amber-300 font-extrabold ring-1 ring-amber-400'
-                      : 'bg-slate-50 text-slate-700 border border-slate-200'
-                  }`}
+                  className={`text-xs font-bold rounded-lg px-2 py-1 cursor-pointer focus:ring-1 focus:ring-blue-500 focus:outline-hidden transition-colors ${selectedStockBranchId && selectedStockBranchId !== activeBranch?.id
+                    ? 'bg-amber-100 text-amber-900 border border-amber-300 font-extrabold ring-1 ring-amber-400'
+                    : 'bg-slate-50 text-slate-700 border border-slate-200'
+                    }`}
                   title="Switch branch to sell/view its inventory"
                 >
                   {branches.map((b) => (

@@ -156,6 +156,7 @@ export interface UpdatePricesRequest {
   productLineId?: string;
   sizeId?: string;
   thicknessId?: string;
+  branchId?: string;
   listPrice: number;
   purchasePercent?: number;
   purchasePrice?: number;
@@ -173,6 +174,31 @@ export interface UpdatePricesRequest {
 }
 
 export type UpdateSkuRequest = UpdatePricesRequest;
+export type GetSkuByIdArg = string | { id: string; branchId?: string };
+
+function normalizeSkuRecord(v: any): ProductVariant & Record<string, any> {
+  const pId = String(v.productId?._id || v.productId || v.product?._id || v.product?.id || '');
+  const bId = String(v.brandId?._id || v.brandId || v.brand?._id || v.brand?.id || v.product?.brandId || '');
+  const cId = String(v.categoryId?._id || v.categoryId || v.category?._id || v.category?.id || v.product?.categoryId || '');
+  const plId = String(v.productLineId?._id || v.productLineId || v.productLine?._id || v.productLine?.id || v.product?.productLineId || '');
+  const sId = String(v.sizeId?._id || v.sizeId || v.size?._id || v.size?.id || '');
+  const tId = String(v.thicknessId?._id || v.thicknessId || v.thickness?._id || v.thickness?.id || '');
+  const retPrice = v.retailPrice || v.walkInPrice || 0;
+  return {
+    ...v,
+    id: v.id || v._id || '',
+    productId: pId,
+    brandId: bId,
+    categoryId: cId,
+    productLineId: plId,
+    sizeId: sId,
+    thicknessId: tId,
+    retailPrice: retPrice,
+    walkInPrice: v.walkInPrice || retPrice,
+    stock: v.stock !== undefined ? v.stock : v.onHand !== undefined ? v.onHand : 0,
+    onHand: v.onHand !== undefined ? v.onHand : v.stock !== undefined ? v.stock : 0,
+  };
+}
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5001/api/v1';
@@ -631,7 +657,7 @@ export const catalogueApi = createApi({
           pagination,
         };
       },
-      providesTags: ['Product'],
+      providesTags: [{ type: 'Product', id: 'LIST' }],
     }),
 
     createProductWithVariant: builder.mutation<
@@ -643,7 +669,59 @@ export const catalogueApi = createApi({
         method: 'POST',
         body,
       }),
-      invalidatesTags: ['Product', 'Variant'],
+      async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
+        try {
+          const { data } = await queryFulfilled;
+          const createdVariant = (data as any)?.data?.variant;
+          const createdProduct = (data as any)?.data?.product;
+          if (!createdVariant) return;
+
+          const normalized = normalizeSkuRecord({
+            ...createdVariant,
+            productId: createdVariant.productId || createdProduct?.id,
+            productName: createdVariant.productName || createdProduct?.name,
+            branchId: createdVariant.branchId || createdProduct?.branchId || arg.destinationBranchId || arg.targetBranchId || '',
+            brandId: createdVariant.brandId || createdProduct?.brandId || arg.brandId,
+            categoryId: createdVariant.categoryId || createdProduct?.categoryId || arg.categoryId,
+            productLineId: createdVariant.productLineId || createdProduct?.productLineId || arg.productLineId || '',
+            brand: createdProduct?.brand,
+            category: createdProduct?.category,
+            productLine: createdProduct?.productLine,
+            status: createdVariant.status || 'ACTIVE',
+          });
+
+          const targetBranchId = normalized.branchId;
+          const cachedArgs = catalogueApi.util.selectCachedArgsForQuery(getState() as any, 'getSkus');
+
+          for (const queryArg of cachedArgs) {
+            const argBranch = queryArg && typeof queryArg === 'object' ? queryArg.branchId : undefined;
+            if (argBranch && targetBranchId && String(argBranch) !== String(targetBranchId)) {
+              continue;
+            }
+            dispatch(
+              catalogueApi.util.updateQueryData('getSkus', queryArg, (draft) => {
+                if (!draft?.data) return;
+                const exists = draft.data.some((item) => item.id === normalized.id || item.sku === normalized.sku);
+                if (!exists) {
+                  draft.data.unshift(normalized);
+                  if (draft.pagination) {
+                    draft.pagination.total = (draft.pagination.total || 0) + 1;
+                  }
+                  if (draft.counts) {
+                    draft.counts.total = (draft.counts.total || 0) + 1;
+                    if (normalized.status === 'ACTIVE') {
+                      draft.counts.active = (draft.counts.active || 0) + 1;
+                    } else {
+                      draft.counts.inactive = (draft.counts.inactive || 0) + 1;
+                    }
+                  }
+                }
+              })
+            );
+          }
+        } catch {}
+      },
+      invalidatesTags: [{ type: 'Product', id: 'LIST' }],
     }),
 
     getSkus: builder.query<
@@ -700,36 +778,21 @@ export const catalogueApi = createApi({
         };
         return {
           success: true,
-          data: rawList.map((v: any) => {
-            const pId = String(v.productId?._id || v.productId || v.product?._id || v.product?.id || '');
-            const bId = String(v.brandId?._id || v.brandId || v.brand?._id || v.brand?.id || '');
-            const cId = String(v.categoryId?._id || v.categoryId || v.category?._id || v.category?.id || '');
-            const sId = String(v.sizeId?._id || v.sizeId || v.size?._id || v.size?.id || '');
-            const tId = String(v.thicknessId?._id || v.thicknessId || v.thickness?._id || v.thickness?.id || '');
-            const retPrice = v.retailPrice || v.walkInPrice || 0;
-            return {
-              ...v,
-              id: v.id || v._id || '',
-              productId: pId,
-              brandId: bId,
-              categoryId: cId,
-              sizeId: sId,
-              thicknessId: tId,
-              retailPrice: retPrice,
-              walkInPrice: v.walkInPrice || retPrice,
-              stock: v.stock !== undefined ? v.stock : v.onHand !== undefined ? v.onHand : 0,
-              onHand: v.onHand !== undefined ? v.onHand : v.stock !== undefined ? v.stock : 0,
-            };
-          }),
+          data: rawList.map(normalizeSkuRecord),
           pagination,
           counts,
         };
       },
-      providesTags: ['Variant'],
+      providesTags: (_result, _error, arg) => {
+        const branchId = arg && typeof arg === 'object' ? arg.branchId : undefined;
+        return [
+          { type: 'Variant', id: branchId ? `BRANCH_${branchId}` : 'LIST' },
+        ];
+      },
     }),
 
     updateSkuPrices: builder.mutation<
-      ApiResponse<{ variant: ProductVariant; priceHistory: unknown }>,
+      ApiResponse<ProductVariant & { variant?: ProductVariant; priceHistory?: unknown }>,
       UpdatePricesRequest
     >({
       query: ({ id, ...body }) => ({
@@ -737,11 +800,35 @@ export const catalogueApi = createApi({
         method: 'PATCH',
         body,
       }),
-      invalidatesTags: ['Variant', 'Product', 'PriceHistory'],
+      async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
+        try {
+          const { data } = await queryFulfilled;
+          const updatedRaw = (data as any)?.data?.variant || (data as any)?.data;
+          if (!updatedRaw) return;
+          const normalized = normalizeSkuRecord(updatedRaw);
+          const cachedArgs = catalogueApi.util.selectCachedArgsForQuery(getState() as any, 'getSkus');
+          for (const queryArg of cachedArgs) {
+            dispatch(
+              catalogueApi.util.updateQueryData('getSkus', queryArg, (draft) => {
+                const idx = draft.data?.findIndex(
+                  (item) => item.id === normalized.id || item.sku === normalized.sku || item.sku === arg.id || item.id === arg.id
+                );
+                if (idx !== undefined && idx >= 0) {
+                  draft.data[idx] = { ...draft.data[idx], ...normalized };
+                }
+              })
+            );
+          }
+        } catch {}
+      },
+      invalidatesTags: (_res, _err, arg) => [
+        { type: 'Variant', id: `DETAIL_${arg.id}` },
+        { type: 'PriceHistory', id: 'LIST' },
+      ],
     }),
 
     updateSku: builder.mutation<
-      ApiResponse<{ variant: ProductVariant; priceHistory: unknown }>,
+      ApiResponse<ProductVariant & { variant?: ProductVariant; priceHistory?: unknown }>,
       UpdateSkuRequest
     >({
       query: ({ id, ...body }) => ({
@@ -749,7 +836,31 @@ export const catalogueApi = createApi({
         method: 'PATCH',
         body,
       }),
-      invalidatesTags: ['Variant', 'Product', 'PriceHistory'],
+      async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
+        try {
+          const { data } = await queryFulfilled;
+          const updatedRaw = (data as any)?.data?.variant || (data as any)?.data;
+          if (!updatedRaw) return;
+          const normalized = normalizeSkuRecord(updatedRaw);
+          const cachedArgs = catalogueApi.util.selectCachedArgsForQuery(getState() as any, 'getSkus');
+          for (const queryArg of cachedArgs) {
+            dispatch(
+              catalogueApi.util.updateQueryData('getSkus', queryArg, (draft) => {
+                const idx = draft.data?.findIndex(
+                  (item) => item.id === normalized.id || item.sku === arg.id || item.id === arg.id
+                );
+                if (idx !== undefined && idx >= 0) {
+                  draft.data[idx] = { ...draft.data[idx], ...normalized };
+                }
+              })
+            );
+          }
+        } catch {}
+      },
+      invalidatesTags: (_res, _err, arg) => [
+        { type: 'Variant', id: `DETAIL_${arg.id}` },
+        { type: 'PriceHistory', id: 'LIST' },
+      ],
     }),
 
     toggleSkuStatus: builder.mutation<
@@ -761,15 +872,55 @@ export const catalogueApi = createApi({
         method: 'PATCH',
         body: { status },
       }),
-      invalidatesTags: ['Variant', 'Product'],
+      async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
+        const patches: Array<{ undo: () => void }> = [];
+        const cachedArgs = catalogueApi.util.selectCachedArgsForQuery(getState() as any, 'getSkus');
+        for (const queryArg of cachedArgs) {
+          patches.push(
+            dispatch(
+              catalogueApi.util.updateQueryData('getSkus', queryArg, (draft) => {
+                const target = draft.data?.find((item) => item.id === arg.id || item.sku === arg.id);
+                if (!target) return;
+                const prevStatus = target.status;
+                target.status = arg.status;
+                if (draft.counts && prevStatus !== arg.status) {
+                  if (arg.status === 'ACTIVE') {
+                    draft.counts.active = (draft.counts.active || 0) + 1;
+                    draft.counts.inactive = Math.max(0, (draft.counts.inactive || 0) - 1);
+                  } else {
+                    draft.counts.active = Math.max(0, (draft.counts.active || 0) - 1);
+                    draft.counts.inactive = (draft.counts.inactive || 0) + 1;
+                  }
+                }
+              })
+            )
+          );
+        }
+        try {
+          await queryFulfilled;
+        } catch {
+          patches.forEach((p) => p.undo());
+        }
+      },
+      invalidatesTags: (_res, _err, arg) => [
+        { type: 'Variant', id: `DETAIL_${arg.id}` },
+      ],
     }),
 
     getSkuById: builder.query<
-      ApiResponse<ProductVariant & { stock?: number; minimumStock?: number }>,
-      string
+      ApiResponse<ProductVariant & { stock?: number; minimumStock?: number; branchId?: string }>,
+      GetSkuByIdArg
     >({
-      query: (id) => `/skus/${id}`,
-      providesTags: ['Variant'],
+      query: (arg) => {
+        if (typeof arg === 'string') return `/skus/${arg}`;
+        const qs = arg.branchId ? `?branchId=${encodeURIComponent(arg.branchId)}` : '';
+        return `/skus/${arg.id}${qs}`;
+      },
+      keepUnusedDataFor: 300,
+      providesTags: (_res, _err, arg) => {
+        const id = typeof arg === 'string' ? arg : arg.id;
+        return [{ type: 'Variant', id: `DETAIL_${id}` }];
+      },
     }),
 
     getSkuPriceHistory: builder.query<ApiResponse<unknown[]>, string>({

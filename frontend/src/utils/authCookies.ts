@@ -8,7 +8,7 @@ export const AUTH_COOKIE_NAME = 'molty_auth_token';
 export const SESSION_COOKIE_NAME = 'molty_session_id';
 export const ROLE_COOKIE_NAME = 'molty_user_role';
 
-const ONE_DAY_SECONDS = 24 * 60 * 60;
+const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60;
 
 /**
  * Sets auth cookies across the frontend origin with strict SameSite=Lax.
@@ -16,7 +16,7 @@ const ONE_DAY_SECONDS = 24 * 60 * 60;
 export function setAuthCookies(
   token: string,
   role: string,
-  maxAgeSeconds: number = ONE_DAY_SECONDS
+  maxAgeSeconds: number = THIRTY_DAYS_SECONDS
 ): void {
   if (typeof document === 'undefined') return;
 
@@ -27,15 +27,39 @@ export function setAuthCookies(
 }
 
 /**
- * Removes all authentication cookies immediately.
+ * Removes all authentication cookies and any accessible site cookies immediately.
  */
 export function clearAuthCookies(): void {
   if (typeof document === 'undefined') return;
 
-  const expireOptions = '; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
-  document.cookie = `${AUTH_COOKIE_NAME}=${expireOptions}`;
-  document.cookie = `${SESSION_COOKIE_NAME}=${expireOptions}`;
-  document.cookie = `${ROLE_COOKIE_NAME}=${expireOptions}`;
+  const expireSuffix = '; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+  const cookieNames = new Set<string>([
+    AUTH_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    ROLE_COOKIE_NAME,
+  ]);
+
+  if (document.cookie) {
+    for (const part of document.cookie.split(';')) {
+      const eqIdx = part.indexOf('=');
+      const rawName = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).trim();
+      if (rawName) cookieNames.add(rawName);
+    }
+  }
+
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const paths = new Set<string>(['/', pathname]);
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  for (const name of cookieNames) {
+    for (const path of paths) {
+      document.cookie = `${name}=; path=${path}${expireSuffix}`;
+      if (hostname && hostname !== 'localhost') {
+        document.cookie = `${name}=; path=${path}; domain=${hostname}${expireSuffix}`;
+        document.cookie = `${name}=; path=${path}; domain=.${hostname}${expireSuffix}`;
+      }
+    }
+  }
 }
 
 /**

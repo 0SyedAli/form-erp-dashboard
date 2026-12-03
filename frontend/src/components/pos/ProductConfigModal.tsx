@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import Image from 'next/image';
 import { isPillowCategory } from '@/lib/pos/pillowCategory';
+import { extractQueryDimensions } from '@/utils/searchRanker';
 import {
   CatalogueProduct,
   ProductVariant,
@@ -140,8 +141,10 @@ export default function ProductConfigModal({
     [productVariants, stockMap]
   );
 
-  // Stock filter tab: 'in_stock' (default) vs 'out_of_stock'
-  const [stockTab, setStockTab] = useState<'in_stock' | 'out_of_stock'>('in_stock');
+  // Stock filter tab: user choice or auto-default to 'in_stock' when in-stock sizes exist
+  const [stockTabOverride, setStockTabOverride] = useState<'in_stock' | 'out_of_stock' | null>(null);
+
+  const queryDims = useMemo(() => extractQueryDimensions(searchQuery), [searchQuery]);
 
   // Partition sizes into in-stock and out-of-stock
   const inStockSizes = useMemo(() => {
@@ -152,6 +155,16 @@ export default function ProductConfigModal({
     return uniqueProductSizes.filter((s) => getSizeStock(s) === 0);
   }, [uniqueProductSizes, getSizeStock]);
 
+  const stockTab = useMemo(() => {
+    if (stockTabOverride) return stockTabOverride;
+    if (queryDims.dim2d) {
+      const inStockHasQuery = inStockSizes.some((s) => s.dimKey.toLowerCase() === queryDims.dim2d);
+      const outStockHasQuery = outOfStockSizes.some((s) => s.dimKey.toLowerCase() === queryDims.dim2d);
+      if (!inStockHasQuery && outStockHasQuery) return 'out_of_stock';
+    }
+    return inStockSizes.length > 0 ? 'in_stock' : 'out_of_stock';
+  }, [stockTabOverride, queryDims.dim2d, inStockSizes, outOfStockSizes]);
+
   // Available unique sizes according to active tab
   const availableSizes = useMemo(() => {
     if (stockTab === 'in_stock') {
@@ -160,20 +173,28 @@ export default function ProductConfigModal({
     return outOfStockSizes;
   }, [stockTab, inStockSizes, outOfStockSizes]);
 
-  // Selected state
-  const [selectedDimKey, setSelectedDimKey] = useState<string>('');
-  const [selectedThicknessId, setSelectedThicknessId] = useState<string>('');
+  // Selected state (user choices reset cleanly on interaction; defaults derived synchronously)
+  const [userDimKey, setUserDimKey] = useState<string>('');
+  const [userThicknessId, setUserThicknessId] = useState<string>('');
   const [quantity, setQuantity] = useState<number | ''>(1);
+  const [customPriceOverride, setCustomPriceOverride] = useState<number | '' | null>(null);
 
-  // Auto-switch stockTab on modal open or product change
-  useEffect(() => {
-    if (!isOpen || !product) return;
-    if (inStockSizes.length > 0) {
-      setStockTab('in_stock');
-    } else {
-      setStockTab('out_of_stock');
+  const selectedDimKey = useMemo(() => {
+    if (userDimKey && availableSizes.some((s) => s.dimKey === userDimKey)) {
+      return userDimKey;
     }
-  }, [isOpen, product?.id, inStockSizes.length]);
+    if (queryDims.dim2d) {
+      const matched = availableSizes.find(
+        (s) => s.dimKey.toLowerCase() === queryDims.dim2d || s.dimKey.toLowerCase().includes(queryDims.dim2d!)
+      );
+      if (matched) return matched.dimKey;
+    }
+    if (stockTab === 'in_stock') {
+      const firstInStock = availableSizes.find((s) => getSizeStock(s) > 0);
+      if (firstInStock) return firstInStock.dimKey;
+    }
+    return availableSizes[0]?.dimKey || '';
+  }, [userDimKey, availableSizes, queryDims.dim2d, stockTab, getSizeStock]);
 
   // Currently selected unique size option
   const selectedSize = useMemo(() => {
@@ -219,6 +240,24 @@ export default function ProductConfigModal({
     }
   }, [selectedSize, productVariants, activeThicknesses, stockMap, stockTab]);
 
+  const selectedThicknessId = useMemo(() => {
+    if (
+      userThicknessId &&
+      availableThicknesses.some((t) => String(t.id) === String(userThicknessId))
+    ) {
+      return userThicknessId;
+    }
+    if (queryDims.thickness !== null && availableThicknesses.length > 0) {
+      const matched = availableThicknesses.find((t) => t.value === queryDims.thickness);
+      if (matched) return String(matched.id);
+    }
+    if (stockTab === 'in_stock') {
+      const firstInStock = availableThicknesses.find((t) => t.stock > 0);
+      if (firstInStock) return String(firstInStock.id);
+    }
+    return availableThicknesses[0] ? String(availableThicknesses[0].id) : '';
+  }, [userThicknessId, availableThicknesses, queryDims.thickness, stockTab]);
+
   // Currently matching variant
   const selectedVariant = useMemo(() => {
     if (isPillow) {
@@ -258,113 +297,20 @@ export default function ProductConfigModal({
     return stockMap[selectedVariant.id] || 0;
   }, [selectedVariant, stockMap]);
 
-  // Auto-select initial size and thickness whenever the product changes or modal opens
-  useEffect(() => {
-    if (!isOpen || !product) return;
-    if (isPillow) {
-      setQuantity(1);
-      return;
-    }
-    if (availableSizes.length === 0) return;
-
-    // Check if searchQuery mentions a specific size dimension (e.g. "72x42", "78x60")
-    let bestSize: UniqueSizeOption | undefined;
-    if (searchQuery) {
-      const normQuery = searchQuery.toLowerCase().replace(/(\d+)\s*[xX*×]\s*(\d+)/g, '$1x$2');
-      bestSize = availableSizes.find((s) => {
-        const dim = s.dimKey.toLowerCase();
-        return normQuery.includes(dim);
-      });
-    }
-
-    if (!bestSize) {
-      if (stockTab === 'in_stock') {
-        bestSize = availableSizes.find((s) => getSizeStock(s) > 0);
-      }
-    }
-    if (!bestSize) {
-      bestSize = availableSizes[0];
-    }
-
-    const initDimKey = bestSize ? bestSize.dimKey : '';
-    setSelectedDimKey(initDimKey);
-
-    if (bestSize) {
-      const matchingVariants = productVariants.filter((v) =>
-        bestSize!.sizeIds.includes(String(v.sizeId))
-      );
-
-      // If searchQuery mentions a thickness number (e.g. 5, 6, 8, 4), match it
-      let chosenVar: ProductVariant | undefined;
-      if (searchQuery) {
-        const thickMatch = searchQuery.match(/\b([1-9]|1[0-2])(?:"|''|inch)?\b/);
-        if (thickMatch) {
-          const targetVal = Number(thickMatch[1]);
-          chosenVar = matchingVariants.find((v) => {
-            const th = activeThicknesses.find((t) => String(t.id) === String(v.thicknessId));
-            return th && th.value === targetVal;
-          });
-        }
-      }
-
-      if (!chosenVar) {
-        if (stockTab === 'in_stock') {
-          chosenVar = matchingVariants.find((v) => (stockMap[v.id] || 0) > 0) || matchingVariants[0];
-        } else {
-          chosenVar = matchingVariants.find((v) => (stockMap[v.id] || 0) === 0) || matchingVariants[0];
-        }
-      }
-
-      if (chosenVar) {
-        setSelectedThicknessId(String(chosenVar.thicknessId));
-      }
-    }
-
-    setQuantity(1);
-  }, [isOpen, product, isPillow, availableSizes, productVariants, stockMap, getSizeStock, searchQuery, activeThicknesses, stockTab]);
-
   // Handle Tab Switch
   const handleTabChange = (newTab: 'in_stock' | 'out_of_stock') => {
-    setStockTab(newTab);
-    const targetSizes = newTab === 'in_stock' ? inStockSizes : outOfStockSizes;
-    if (targetSizes.length > 0) {
-      const firstSize = targetSizes[0];
-      setSelectedDimKey(firstSize.dimKey);
-      const matchingVariants = productVariants.filter((v) =>
-        firstSize.sizeIds.includes(String(v.sizeId))
-      );
-      if (newTab === 'in_stock') {
-        const inStockVar = matchingVariants.find((v) => (stockMap[v.id] || 0) > 0);
-        setSelectedThicknessId(String(inStockVar ? inStockVar.thicknessId : (matchingVariants[0]?.thicknessId || '')));
-      } else {
-        const outStockVar = matchingVariants.find((v) => (stockMap[v.id] || 0) === 0);
-        setSelectedThicknessId(String(outStockVar ? outStockVar.thicknessId : (matchingVariants[0]?.thicknessId || '')));
-      }
-    }
+    setStockTabOverride(newTab);
+    setUserDimKey('');
+    setUserThicknessId('');
+    setCustomPriceOverride(null);
+    setQuantity(1);
   };
 
   // Handle Size change
   const handleSelectSize = (dimKey: string) => {
-    setSelectedDimKey(dimKey);
-    const newSize = availableSizes.find((s) => s.dimKey === dimKey);
-    if (newSize) {
-      const matchingVariants = productVariants.filter((v) =>
-        newSize.sizeIds.includes(String(v.sizeId))
-      );
-      if (stockTab === 'in_stock') {
-        const inStockVar = matchingVariants.find((v) => (stockMap[v.id] || 0) > 0);
-        const chosenVar = inStockVar || matchingVariants[0];
-        if (chosenVar) {
-          setSelectedThicknessId(String(chosenVar.thicknessId));
-        }
-      } else {
-        const outStockVar = matchingVariants.find((v) => (stockMap[v.id] || 0) === 0);
-        const chosenVar = outStockVar || matchingVariants[0];
-        if (chosenVar) {
-          setSelectedThicknessId(String(chosenVar.thicknessId));
-        }
-      }
-    }
+    setUserDimKey(dimKey);
+    setUserThicknessId('');
+    setCustomPriceOverride(null);
     setQuantity(1);
   };
 
@@ -398,12 +344,7 @@ export default function ProductConfigModal({
     return basePrice;
   }, [selectedVariant, getVariantPrice, basePrice]);
 
-  // Editable price state for temporary price adjustments / negotiations
-  const [customPrice, setCustomPrice] = useState<number | ''>('');
-
-  useEffect(() => {
-    setCustomPrice(unitPrice);
-  }, [unitPrice, selectedVariant?.id, selectedDimKey, selectedThicknessId]);
+  const customPrice = customPriceOverride !== null ? customPriceOverride : unitPrice;
 
   const effectiveUnitPrice = typeof customPrice === 'number' && customPrice >= 0 ? customPrice : unitPrice;
   const validQty = Math.max(1, Number(quantity) || 1);
@@ -655,7 +596,8 @@ export default function ProductConfigModal({
                       key={th.id}
                       type="button"
                       onClick={() => {
-                        setSelectedThicknessId(th.id);
+                        setUserThicknessId(th.id);
+                        setCustomPriceOverride(null);
                         setQuantity(1);
                       }}
                       className={`h-11 rounded-xl border-2 font-bold text-xs flex items-center justify-center gap-1 transition-all relative cursor-pointer ${isSelected
@@ -751,11 +693,11 @@ export default function ProductConfigModal({
                   value={customPrice}
                   onChange={(e) => {
                     const val = e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value) || 0);
-                    setCustomPrice(val);
+                    setCustomPriceOverride(val);
                   }}
                   onBlur={() => {
                     if (customPrice === '' || Number(customPrice) < 0) {
-                      setCustomPrice(unitPrice);
+                      setCustomPriceOverride(null);
                     }
                   }}
                   className="w-20 sm:w-24 text-sm sm:text-base font-bold text-slate-900 border-none focus:outline-hidden font-sans"

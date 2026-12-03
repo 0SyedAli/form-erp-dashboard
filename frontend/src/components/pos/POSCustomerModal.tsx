@@ -10,7 +10,6 @@ import {
   User,
   Truck,
   AlertCircle,
-  WifiOff,
 } from 'lucide-react';
 import { useGetCustomersQuery, useCreateCustomerMutation } from '@/store/services/apiSlice';
 import {
@@ -20,9 +19,9 @@ import {
 import {
   queueOfflineCustomer,
   getPendingCustomers,
-  getMasterSnapshot,
-  saveMasterSnapshot,
+  saveOfflineCustomersSnapshot,
 } from '@/lib/offline/posOfflineDb';
+import { useOnlineStatus } from '@/lib/offline/posOfflineSync';
 
 interface POSCustomerModalProps {
   isOpen: boolean;
@@ -43,34 +42,44 @@ export default function POSCustomerModal({
   branchId,
   initialCustomers = [],
 }: POSCustomerModalProps) {
-  const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE === 'backend';
+  const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE !== 'demo';
 
   const [offlineCustomers, setOfflineCustomers] = useState<Customer[]>([]);
-  const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  const isOnline = useOnlineStatus();
 
   // Load offline customers and pending offline created customers on open
   useEffect(() => {
-    if (isOpen) {
-      Promise.all([getMasterSnapshot(), getPendingCustomers()])
-        .then(([snapshot, pendingList]) => {
-          const snapshotCustomers = snapshot?.customers || [];
-          const pendingCustomers = (pendingList || []).map((p) => p.customerData as Customer);
+    if (!isOpen) return;
+    let active = true;
+    Promise.all([
+      import('@/lib/offline/posOfflineDb').then((m) => m.getMasterSnapshot()),
+      getPendingCustomers(),
+    ])
+      .then(([snapshot, pendingList]) => {
+        if (!active) return;
+        const snapshotCustomers = snapshot?.customers || [];
+        const pendingCustomers = (pendingList || []).map((p) => p.customerData as Customer);
 
-          // Merge without duplicates (pending first)
-          const map = new Map<string, Customer>();
-          pendingCustomers.forEach((c: any) => {
-            const id = String(c?.id || c?._id || '');
-            if (id) map.set(id, c);
-          });
-          snapshotCustomers.forEach((c: any) => {
-            const id = String(c?.id || c?._id || '');
-            if (id && !map.has(id)) map.set(id, c);
-          });
+        // Merge without duplicates (pending first)
+        const map = new Map<string, Customer>();
+        pendingCustomers.forEach((c) => {
+          const rec = c as unknown as Record<string, unknown>;
+          const id = String(rec?.id || rec?._id || '');
+          if (id) map.set(id, c);
+        });
+        snapshotCustomers.forEach((c) => {
+          const rec = c as unknown as Record<string, unknown>;
+          const id = String(rec?.id || rec?._id || '');
+          if (id && !map.has(id)) map.set(id, c);
+        });
 
-          setOfflineCustomers(Array.from(map.values()));
-        })
-        .catch(() => { });
-    }
+        setOfflineCustomers(Array.from(map.values()));
+      })
+      .catch(() => { });
+
+    return () => {
+      active = false;
+    };
   }, [isOpen]);
 
   const { data: demoCustomers = [], isLoading: isDemoLoading } = useGetCustomersQuery(undefined, {
@@ -80,7 +89,7 @@ export default function POSCustomerModal({
 
   const { data: backendCustomers = [], isLoading: isBackendLoading } = useGetBackendCustomersQuery(
     branchId ? { branchId } : undefined,
-    { skip: !isBackendMode || !isOnline }
+    { skip: !isOpen || !isBackendMode || !isOnline }
   );
   const [createCustomerBackendMutation, { isLoading: isBackendCreating }] =
     useCreateBackendCustomerMutation();
@@ -104,24 +113,26 @@ export default function POSCustomerModal({
     }
 
     // Combine pending + baseList uniquely
-    const map = new Map<string, any>();
-    pendingOnly.forEach((c: any) => {
-      const id = String(c?.id || c?._id || '');
-      if (id) map.set(id, c);
+    const map = new Map<string, Record<string, unknown>>();
+    pendingOnly.forEach((c) => {
+      const rec = c as unknown as Record<string, unknown>;
+      const id = String(rec?.id || rec?._id || '');
+      if (id) map.set(id, rec);
     });
-    baseList.forEach((c: any) => {
-      const id = String(c?.id || c?._id || '');
-      if (id && !map.has(id)) map.set(id, c);
+    baseList.forEach((c) => {
+      const rec = c as unknown as Record<string, unknown>;
+      const id = String(rec?.id || rec?._id || '');
+      if (id && !map.has(id)) map.set(id, rec);
     });
 
     // Standardize IDs and fields
-    return Array.from(map.values()).map((c: any) => ({
+    return Array.from(map.values()).map((c) => ({
       ...c,
       id: String(c.id || c._id || ''),
       _id: String(c.id || c._id || ''),
       currentOutstanding: Number(c.currentOutstanding ?? c.outstandingBalance ?? 0),
       creditLimit: Number(c.creditLimit || 0),
-    }));
+    })) as unknown as Customer[];
   }, [isBackendMode, backendCustomers, initialCustomers, offlineCustomers, demoCustomers]);
 
   const isLoading = isBackendMode ? (isOnline && isBackendLoading && customers.length === 0) : isDemoLoading;
@@ -177,7 +188,7 @@ export default function POSCustomerModal({
             customerCode: `TEMP-${Date.now().toString().slice(-4)}`,
             name: newName.trim(),
             phone: newPhone.trim(),
-            customerType: newType as any,
+            customerType: newType,
             branchId: branchId || undefined,
             creditEnabled: true,
             creditLimit: newCreditLimit,
@@ -201,11 +212,11 @@ export default function POSCustomerModal({
 
           // Also update master snapshot with this offline customer
           try {
-            const currentSnap = await getMasterSnapshot();
-            if (currentSnap) {
-              const updatedList = [offlineCustomer, ...(currentSnap.customers || [])];
-              await saveMasterSnapshot({ ...currentSnap, customers: updatedList });
-            }
+            const updatedList = [
+              offlineCustomer,
+              ...customers.filter((c) => c.id !== offlineCustomer.id),
+            ];
+            await saveOfflineCustomersSnapshot(updatedList);
           } catch { }
 
           // Immediately reflect in offlineCustomers local state
@@ -220,7 +231,7 @@ export default function POSCustomerModal({
           const created = await createCustomerBackendMutation({
             name: newName.trim(),
             phone: newPhone.trim(),
-            customerType: newType as any,
+            customerType: newType,
             branchId: branchId || undefined,
             creditEnabled: true,
             creditLimit: newCreditLimit,
@@ -232,7 +243,7 @@ export default function POSCustomerModal({
           onSelectCustomer(created as unknown as Customer);
           onClose();
           return;
-        } catch (networkErr: any) {
+        } catch {
           // If network failed unexpectedly during request, gracefully fallback to offline queue
           const tempId = `TEMP_CUST_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
           const offlineCustomer: Customer = {
@@ -242,7 +253,7 @@ export default function POSCustomerModal({
             customerCode: `TEMP-${Date.now().toString().slice(-4)}`,
             name: newName.trim(),
             phone: newPhone.trim(),
-            customerType: newType as any,
+            customerType: newType,
             branchId: branchId || undefined,
             creditEnabled: true,
             creditLimit: newCreditLimit,
@@ -265,11 +276,11 @@ export default function POSCustomerModal({
           });
 
           try {
-            const currentSnap = await getMasterSnapshot();
-            if (currentSnap) {
-              const updatedList = [offlineCustomer, ...(currentSnap.customers || [])];
-              await saveMasterSnapshot({ ...currentSnap, customers: updatedList });
-            }
+            const updatedList = [
+              offlineCustomer,
+              ...customers.filter((c) => c.id !== offlineCustomer.id),
+            ];
+            await saveOfflineCustomersSnapshot(updatedList);
           } catch { }
 
           setOfflineCustomers((prev) => [offlineCustomer, ...prev]);
@@ -293,8 +304,9 @@ export default function POSCustomerModal({
 
       onSelectCustomer(created);
       onClose();
-    } catch (err: any) {
-      setCreateError(err?.data?.message || (err as Error).message || 'Failed to create customer');
+    } catch (err: unknown) {
+      const e = err as { data?: { message?: string }; message?: string };
+      setCreateError(e?.data?.message || e?.message || 'Failed to create customer');
     }
   };
 
@@ -422,9 +434,7 @@ export default function POSCustomerModal({
               ) : (
                 filteredCustomers.map((c) => {
                   const isSelected = selectedCustomerId === c.id;
-                  const availableCredit = Math.max(0, c.creditLimit - c.currentOutstanding);
                   const isCreditExceeded = Boolean(c.creditLimit > 0 && c.currentOutstanding >= c.creditLimit);
-                  const overLimitAmount = isCreditExceeded ? c.currentOutstanding - c.creditLimit : 0;
 
                   return (
                     <div

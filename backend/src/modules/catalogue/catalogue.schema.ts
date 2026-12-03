@@ -148,6 +148,7 @@ export const updateSkuSchema = z.object({
     productLineId: z.string().optional(),
     sizeId: z.string().optional(),
     thicknessId: z.string().optional(),
+    branchId: z.string().optional(),
     imageUrl: z.string().optional(),
     listPrice: z.coerce.number().min(0).optional(),
     purchasePercent: z.coerce.number().min(0).max(100).optional(),

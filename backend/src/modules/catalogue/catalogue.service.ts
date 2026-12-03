@@ -1308,14 +1308,33 @@ export class CatalogueService {
         product: {
           id: product._id.toString(),
           name: product.name,
+          branchId: targetBranch._id.toString(),
+          brandId: brand._id.toString(),
+          categoryId: category._id.toString(),
+          productLineId: productLine?._id?.toString() || '',
           brand: { id: brand._id.toString(), name: brand.name, code: brand.code },
           category: { id: category._id.toString(), name: category.name, code: category.code },
+          productLine: productLine
+            ? { id: productLine._id.toString(), name: productLine.name, code: productLine.code }
+            : undefined,
         },
         variant: {
           id: variant._id.toString(),
+          productId: product._id.toString(),
+          productName: product.name,
+          branchId: targetBranch._id.toString(),
+          brandId: brand._id.toString(),
+          categoryId: category._id.toString(),
+          productLineId: productLine?._id?.toString() || '',
+          sizeId: size._id.toString(),
+          thicknessId: thickness?._id?.toString() || '',
           sku: variant.sku,
-          size: { id: size._id.toString(), label: size.displayLabel },
-          thickness: { id: thickness._id.toString(), label: thickness.displayLabel },
+          posDisplayName: variant.posDisplayName || '',
+          status: variant.status,
+          size: { id: size._id.toString(), displayLabel: size.displayLabel, label: size.displayLabel, length: size.length, width: size.width },
+          thickness: thickness
+            ? { id: thickness._id.toString(), displayLabel: thickness.displayLabel, label: thickness.displayLabel, value: thickness.value }
+            : undefined,
           listPrice: toRupees(variant.listPrice),
           purchasePrice: toRupees(variant.purchasePrice),
           purchaseDiscountPercent: variant.purchaseDiscountPercent,
@@ -1326,6 +1345,7 @@ export class CatalogueService {
           distributorPrice: toRupees(variant.distributorPrice || 0),
           distributorDiscountPercent: variant.distributorDiscountPercent,
           initialStockCommitted: initialStockCreated,
+          stock: input.stock || 0,
           onHand: input.stock || 0,
           minimumStock: input.minimumStock ?? 5,
         },
@@ -1620,7 +1640,7 @@ export class CatalogueService {
     };
   }
 
-  public static async getSkuById(id: string, isSuperAdmin = false) {
+  public static async getSkuById(id: string, isSuperAdmin = false, branchId?: string) {
     let variant: any;
     if (mongoose.Types.ObjectId.isValid(id)) {
       variant = await Variant.findById(id);
@@ -1639,7 +1659,7 @@ export class CatalogueService {
       {
         path: 'productId',
         populate: [
-          { path: 'brandId', select: 'name code' },
+          { path: 'brandId', select: 'name code hasThickness' },
           { path: 'categoryId', select: 'name code' },
           { path: 'productLineId', select: 'name code' },
         ],
@@ -1648,13 +1668,23 @@ export class CatalogueService {
       { path: 'thicknessId', select: 'value displayLabel' },
     ]);
 
-    const stockDoc =
-      (await StockBalance.findOne({ variantId: variant._id })) ||
-      (await StockBalance.findOne({ sku: variant.sku }));
+    const effectiveBranchId =
+      (branchId && mongoose.Types.ObjectId.isValid(branchId) ? branchId : undefined) ||
+      (variant.productId as any)?.branchId?.toString();
+
+    const stockFilter: any = {
+      $or: [{ variantId: variant._id }, { sku: variant.sku }],
+    };
+    if (effectiveBranchId && mongoose.Types.ObjectId.isValid(effectiveBranchId)) {
+      stockFilter.branchId = new mongoose.Types.ObjectId(effectiveBranchId);
+    }
+
+    const stockDoc = await StockBalance.findOne(stockFilter).lean();
 
     const res: any = {
       id: variant._id.toString(),
       sku: variant.sku,
+      branchId: effectiveBranchId || '',
       product: variant.productId,
       size: variant.sizeId,
       thickness: variant.thicknessId,
@@ -1733,9 +1763,6 @@ export class CatalogueService {
     const size = input.sizeId
       ? await resolveEntity(Size, input.sizeId)
       : currentSize;
-    const thickness = input.thicknessId
-      ? await resolveEntity(Thickness, input.thicknessId)
-      : currentThick;
 
     if (!brand || brand.status !== 'ACTIVE') {
       throw new AppError('Brand not found or inactive.', 400, 'INVALID_BRAND');
@@ -1750,10 +1777,16 @@ export class CatalogueService {
         'CATEGORY_BRAND_MISMATCH'
       );
     }
+
+    const brandRequiresThickness = brand.hasThickness !== false;
+    const thickness = brandRequiresThickness
+      ? (input.thicknessId ? await resolveEntity(Thickness, input.thicknessId) : currentThick)
+      : null;
+
     if (!size || size.status !== 'ACTIVE') {
       throw new AppError('Size not found or inactive.', 400, 'INVALID_SIZE');
     }
-    if (!thickness || thickness.status !== 'ACTIVE') {
+    if (brandRequiresThickness && (!thickness || thickness.status !== 'ACTIVE')) {
       throw new AppError('Thickness not found or inactive.', 400, 'INVALID_THICKNESS');
     }
 
@@ -1812,18 +1845,24 @@ export class CatalogueService {
 
     variant.productId = product._id;
     variant.sizeId = size._id;
-    variant.thicknessId = thickness._id;
+    variant.thicknessId = thickness ? thickness._id : undefined;
 
     // Check for duplicate variant under the target product
-    const duplicateVariant = await Variant.findOne({
+    const duplicateVariantFilter: any = {
       _id: { $ne: variant._id },
       productId: product._id,
       sizeId: size._id,
-      thicknessId: thickness._id,
-    });
+    };
+    if (thickness) {
+      duplicateVariantFilter.thicknessId = thickness._id;
+    } else {
+      duplicateVariantFilter.$or = [{ thicknessId: { $exists: false } }, { thicknessId: null }];
+    }
+    const duplicateVariant = await Variant.findOne(duplicateVariantFilter);
     if (duplicateVariant) {
+      const thickDesc = thickness ? ` and thickness '${thickness.displayLabel || thickness.value}'` : '';
       throw new AppError(
-        `A variant with size '${size.displayLabel}' and thickness '${thickness.displayLabel || thickness.value}' already exists for product '${product.name}' (SKU: ${duplicateVariant.sku}).`,
+        `A variant with size '${size.displayLabel}'${thickDesc} already exists for product '${product.name}' (SKU: ${duplicateVariant.sku}).`,
         409,
         'DUPLICATE_VARIANT'
       );
@@ -1835,11 +1874,12 @@ export class CatalogueService {
       (input.categoryId && input.categoryId !== currentCatIdStr) ||
       (input.productLineId && input.productLineId !== currentLineIdStr) ||
       (input.sizeId && input.sizeId !== currentSize?._id?.toString()) ||
-      (input.thicknessId && input.thicknessId !== currentThick?._id?.toString());
+      (brandRequiresThickness && input.thicknessId && input.thicknessId !== currentThick?._id?.toString()) ||
+      (!brandRequiresThickness && Boolean(currentThick));
 
     if (isSpecChanged) {
       const plCode = productLine?.name || productLine?.code;
-      const newSku = generateSkuCode(brand.code, category.code, size.displayLabel, thickness.value, plCode);
+      const newSku = generateSkuCode(brand.code, category.code, size.displayLabel, thickness ? thickness.value : undefined, plCode);
       const oldSku = variant.sku;
 
       if (newSku !== oldSku) {
@@ -1998,13 +2038,21 @@ export class CatalogueService {
       }
     }
 
+    const scopedBranchId =
+      (input.branchId && mongoose.Types.ObjectId.isValid(input.branchId) ? input.branchId : undefined) ||
+      (product?.branchId?.toString ? product.branchId.toString() : currentProd?.branchId?.toString());
+
     // 6. Stock & Minimum Stock updates
     if (input.stock !== undefined || input.minimumStock !== undefined) {
-      let stockDoc =
-        (await StockBalance.findOne({ variantId: variant._id })) ||
-        (await StockBalance.findOne({ sku: variant.sku }));
+      const stockLookup: any = {
+        $or: [{ variantId: variant._id }, { sku: variant.sku }],
+      };
+      if (scopedBranchId && mongoose.Types.ObjectId.isValid(scopedBranchId)) {
+        stockLookup.branchId = new mongoose.Types.ObjectId(scopedBranchId);
+      }
+      let stockDoc = await StockBalance.findOne(stockLookup);
 
-      const branchAndLoc = await this.resolvePrimaryBranchAndLocation();
+      const branchAndLoc = await this.resolvePrimaryBranchAndLocation(undefined, scopedBranchId);
 
       if (!stockDoc && branchAndLoc) {
         stockDoc = await StockBalance.create({
@@ -2079,15 +2127,38 @@ export class CatalogueService {
       await PriceHistory.insertMany(auditHistoryRecords);
     }
 
-    const finalStockDoc =
-      (await StockBalance.findOne({ variantId: variant._id })) ||
-      (await StockBalance.findOne({ sku: variant.sku }));
+    const finalStockLookup: any = {
+      $or: [{ variantId: variant._id }, { sku: variant.sku }],
+    };
+    if (scopedBranchId && mongoose.Types.ObjectId.isValid(scopedBranchId)) {
+      finalStockLookup.branchId = new mongoose.Types.ObjectId(scopedBranchId);
+    }
+    const finalStockDoc = await StockBalance.findOne(finalStockLookup).lean();
 
     PosService.invalidatePOSCache();
 
     return {
       id: variant._id.toString(),
       sku: variant.sku,
+      posDisplayName: variant.posDisplayName || '',
+      productId: product._id.toString(),
+      productName: product.name,
+      branchId: scopedBranchId || product?.branchId?.toString() || '',
+      brandId: brand._id.toString(),
+      categoryId: category._id.toString(),
+      productLineId: productLine?._id?.toString() || '',
+      sizeId: size._id.toString(),
+      thicknessId: thickness?._id?.toString() || '',
+      brand: { _id: brand._id.toString(), id: brand._id.toString(), name: brand.name, code: brand.code },
+      category: { _id: category._id.toString(), id: category._id.toString(), name: category.name, code: category.code },
+      productLine: productLine
+        ? { _id: productLine._id.toString(), id: productLine._id.toString(), name: productLine.name, code: productLine.code }
+        : undefined,
+      size: { _id: size._id.toString(), id: size._id.toString(), displayLabel: size.displayLabel, length: size.length, width: size.width },
+      thickness: thickness
+        ? { _id: thickness._id.toString(), id: thickness._id.toString(), displayLabel: thickness.displayLabel, value: thickness.value }
+        : undefined,
+      status: variant.status,
       listPrice: toRupees(variant.listPrice),
       purchasePrice: toRupees(variant.purchasePrice),
       purchaseDiscountPercent: variant.purchaseDiscountPercent,
@@ -2098,6 +2169,7 @@ export class CatalogueService {
       distributorPrice: toRupees(variant.distributorPrice || 0),
       distributorDiscountPercent: variant.distributorDiscountPercent,
       stock: finalStockDoc ? finalStockDoc.onHand : 0,
+      onHand: finalStockDoc ? finalStockDoc.onHand : 0,
       minimumStock: finalStockDoc?.reorderLevel ?? 5,
       changesRecorded: auditHistoryRecords.length,
     };

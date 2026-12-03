@@ -1,11 +1,11 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
 import { useAppSelector } from '@/store';
 import {
   Menu,
   Bell,
-  Search,
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -53,13 +53,13 @@ export default function Header({
       {/* Right: Notifications & User Profile */}
       <div className="flex items-center gap-3">
         {/* Open Unified POS Quick Button */}
-        <a
+        <Link
           href="/pos"
           className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700/10 text-brand-burgundy hover:bg-rose-700 hover:text-white text-xs font-semibold transition-colors"
           title="Open Full-Screen POS"
         >
           <span>Open POS</span>
-        </a>
+        </Link>
 
         {/* Notifications Icon with badge */}
         <button

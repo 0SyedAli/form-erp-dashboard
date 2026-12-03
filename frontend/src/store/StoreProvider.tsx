@@ -7,13 +7,13 @@ import { store, useAppDispatch } from './index';
 import { muiTheme } from '@/theme/muiTheme';
 import { useGetMeQuery } from './services/authApi';
 import { setAuthenticatedAccount, markSessionChecked } from './slices/authSlice';
+import { useIsHydrated } from '@/lib/offline/posOfflineSync';
 
 function SessionInitializer({ children }: { children: React.ReactNode }) {
   const dispatch = useAppDispatch();
-  const [mounted, setMounted] = React.useState(false);
+  const mounted = useIsHydrated();
 
   useEffect(() => {
-    setMounted(true);
     try {
       const raw = localStorage.getItem('molty_auth_session');
       if (raw) {
@@ -22,11 +22,14 @@ function SessionInitializer({ children }: { children: React.ReactNode }) {
           dispatch(setAuthenticatedAccount(parsed.account));
         }
       }
-    } catch {}
+    } catch { }
   }, [dispatch]);
 
+  const isNavigatorOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
+
   const { data, isSuccess, isError } = useGetMeQuery(undefined, {
-    skip: !mounted,
+    skip: !mounted || isNavigatorOffline,
   });
 
   useEffect(() => {

@@ -15,6 +15,7 @@ import {
   useDeleteInvoiceMutation,
 } from '@/store/services/posApi';
 import { useAppSelector } from '@/store';
+import { useIsHydrated } from '@/lib/offline/posOfflineSync';
 import { Invoice } from '@/types';
 import AppLayout from '@/components/layout/AppLayout';
 import { getPendingSales, removePendingSale } from '@/lib/offline/posOfflineDb';
@@ -61,14 +62,11 @@ function SalesHistoryContent() {
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const isBackendMode = process.env.NEXT_PUBLIC_DATA_MODE !== 'demo';
 
-  const [mounted, setMounted] = useState(false);
+  const mounted = useIsHydrated();
+
   const [activeTab, setActiveTab] = useState<'SALES' | 'DISPATCHES'>('SALES');
   const userBranchId = currentUser?.assignedBranchId || currentUser?.branchId;
   const [selectedBranchId, setSelectedBranchId] = useState('ALL');
-
-  React.useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const { data: demoInvoices = [], isLoading: isDemoLoading } = useGetInvoicesQuery(
     {},
@@ -121,22 +119,12 @@ function SalesHistoryContent() {
       }
     };
 
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        e.preventDefault();
-        e.returnValue = 'Offline Mode Active.';
-        return e.returnValue;
-      }
-    };
-
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
-    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
     };
   }, []);
 

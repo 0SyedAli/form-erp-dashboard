@@ -65,6 +65,7 @@ export class AuthController {
         domain: env.COOKIE_DOMAIN && env.COOKIE_DOMAIN !== 'localhost' ? env.COOKIE_DOMAIN : undefined,
         path: '/',
       });
+      res.setHeader('Cache-Control', 'no-store');
 
       sendSuccess(res, null, 'Logged out successfully');
     } catch {

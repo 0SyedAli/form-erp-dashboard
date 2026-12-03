@@ -117,21 +117,34 @@ export class AuthService {
   }
 
   /**
-   * Invalidates active session.
+   * Invalidates active session in a single DB round-trip and audits asynchronously.
    */
   public static async logout(rawToken: string, accountId?: string) {
+    let resolvedAccountId = accountId;
+
     if (rawToken) {
       const tokenHash = hashToken(rawToken);
-      await Session.updateOne({ tokenHash }, { isValid: false });
+      const invalidated = await Session.findOneAndUpdate(
+        { tokenHash },
+        { $set: { isValid: false } },
+        { new: false }
+      )
+        .select('accountId')
+        .lean();
+
+      if (!resolvedAccountId && invalidated?.accountId) {
+        resolvedAccountId = invalidated.accountId.toString();
+      }
     }
 
-    if (accountId) {
-      await AuditLog.create({
+    if (resolvedAccountId) {
+      // Non-blocking audit write so logout returns immediately
+      void AuditLog.create({
         action: 'AUTH_LOGOUT',
         entity: 'Account',
-        entityId: accountId,
+        entityId: resolvedAccountId,
         details: { timestamp: new Date() },
-      });
+      }).catch(() => {});
     }
   }
 
