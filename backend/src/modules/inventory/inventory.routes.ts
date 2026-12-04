@@ -199,12 +199,19 @@ inventoryRoutes.get(
 );
 
 // ==========================================
-// INVENTORY SUMMARY
+// INVENTORY SUMMARY & DASHBOARD
 // ==========================================
 inventoryRoutes.get(
   '/summary',
   authenticate,
   requireBranchPermission('viewStock'),
   InventoryController.getInventorySummary
+);
+
+inventoryRoutes.get(
+  '/dashboard',
+  authenticate,
+  requireBranchPermission('viewStock'),
+  InventoryController.getInventoryDashboard
 );
 

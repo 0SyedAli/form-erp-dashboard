@@ -159,6 +159,7 @@ export interface SalesInvoice {
   branch?: { _id: string; name: string; code: string; address?: string; phone?: string };
   sourceBranchId?: string;
   sourceBranch?: { _id: string; name: string; code: string; shopNumber?: string; address?: string; phone?: string };
+  branchName?: string;
   isInterBranch?: boolean;
   customerId?: string;
   customer?: { _id: string; name: string; phone: string; address?: string; currentOutstanding?: number };
@@ -177,9 +178,13 @@ export interface SalesInvoice {
   taxAmount: number;
   grandTotal: number;
   netAmount?: number;
+  totalAmount?: number;
+  total?: number;
   amountPaid: number;
+  paidAmount?: number;
   amountReceived?: number;
   amountDue: number;
+  balanceDue?: number;
   changeAmount?: number;
   dueDate?: string;
   invoiceDate?: string;

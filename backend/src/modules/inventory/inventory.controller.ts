@@ -362,4 +362,17 @@ export class InventoryController {
       InventoryController.handleError(res, error, 'Failed to fetch inventory summary.');
     }
   }
+
+  public static async getInventoryDashboard(req: Request, res: Response): Promise<void> {
+    try {
+      const userContext = InventoryController.getUserContext(req);
+      const data = await InventoryService.getInventoryDashboard(
+        { branchId: req.query.branchId as string | undefined },
+        userContext
+      );
+      sendSuccess(res, data, 'Inventory dashboard metrics retrieved.');
+    } catch (error) {
+      InventoryController.handleError(res, error, 'Failed to fetch inventory dashboard.');
+    }
+  }
 }

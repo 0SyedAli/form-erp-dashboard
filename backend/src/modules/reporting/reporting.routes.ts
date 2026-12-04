@@ -5,7 +5,10 @@ import {
   requireSuperAdmin,
   enforceBranchBoundary,
 } from '../../middleware/auth.middleware.js';
-import { requireBranchPermission } from '../../middleware/branchPermission.middleware.js';
+import {
+  requireBranchPermission,
+  requireAnyBranchPermission,
+} from '../../middleware/branchPermission.middleware.js';
 
 export const reportingRoutes = Router();
 
@@ -34,10 +37,10 @@ reportingRoutes.get('/receivables/aging', requireBranchPermission('reports'), Re
 reportingRoutes.get('/collections/summary', requireBranchPermission('reports'), ReportingController.getCollectionsSummary);
 
 // 4. Inventory Reports
-reportingRoutes.get('/inventory/summary', requireBranchPermission('reports'), ReportingController.getInventorySummary);
-reportingRoutes.get('/inventory/low-stock', requireBranchPermission('reports'), ReportingController.getInventoryLowStock);
+reportingRoutes.get('/inventory/summary', requireAnyBranchPermission(['reports', 'viewStock']), ReportingController.getInventorySummary);
+reportingRoutes.get('/inventory/low-stock', requireAnyBranchPermission(['reports', 'viewStock']), ReportingController.getInventoryLowStock);
 reportingRoutes.get('/inventory/valuation', requireSuperAdmin, ReportingController.getInventoryValuation);
-reportingRoutes.get('/inventory/movements', requireBranchPermission('reports'), ReportingController.getInventoryMovements);
+reportingRoutes.get('/inventory/movements', requireAnyBranchPermission(['reports', 'viewStock']), ReportingController.getInventoryMovements);
 
 // 5. Purchasing & Payables Reports
 reportingRoutes.get('/purchases/summary', requireBranchPermission('reports'), ReportingController.getPurchasingSummary);

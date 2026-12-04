@@ -11,6 +11,8 @@ import { IdempotencyKey } from '../../models/idempotencyKey.model.js';
 import { STOCK_MOVEMENT_TYPES } from '../../constants/index.js';
 import { AppError } from '../../utils/apiResponse.js';
 import { runTransaction } from '../../utils/transaction.js';
+import { toRupees } from '../../utils/financial.js';
+import { resolveDateRange } from '../../utils/dateRange.js';
 
 export interface UserContext {
   accountId: string;
@@ -1599,6 +1601,390 @@ export class InventoryService {
       lowStockAlertsCount: lowStockCount,
       outOfStockCount,
       inTransitTransfersCount: inTransitTransfers,
+    };
+  }
+
+  // ==========================================
+  // 9. CONSOLIDATED INVENTORY OVERVIEW DASHBOARD
+  // ==========================================
+
+  public static async getInventoryDashboard(
+    query: { branchId?: string },
+    userContext: UserContext
+  ) {
+    const isSuperAdmin = userContext.role === 'SUPER_ADMIN';
+    let scopedBranchId: mongoose.Types.ObjectId | undefined;
+
+    if (!isSuperAdmin) {
+      if (!userContext.branchId) {
+        throw new AppError('Branch user is not bound to a valid branch.', 403, 'UNBOUND_BRANCH');
+      }
+      scopedBranchId = await resolveBranchObjectId(userContext.branchId);
+    } else if (query.branchId && query.branchId !== 'all' && query.branchId !== 'ALL') {
+      scopedBranchId = await resolveBranchObjectId(query.branchId);
+    }
+
+    const balanceMatch: Record<string, unknown> = scopedBranchId ? { branchId: scopedBranchId } : {};
+    const locationMatch: Record<string, unknown> = {
+      isActive: true,
+      ...(scopedBranchId ? { branchId: scopedBranchId } : {}),
+    };
+    const transferScope = scopedBranchId
+      ? { $or: [{ fromBranchId: scopedBranchId }, { toBranchId: scopedBranchId }] }
+      : {};
+    const { start: monthStart, end: monthEnd } = resolveDateRange('thisMonth');
+
+    const [
+      balanceAgg,
+      totalLocations,
+      pendingTransfers,
+      inTransitTransferDocs,
+      receivedMonthAgg,
+      recentMovementDocs,
+    ] = await Promise.all([
+      StockBalance.aggregate([
+        { $match: balanceMatch },
+        {
+          $lookup: {
+            from: 'stocklocations',
+            localField: 'stockLocationId',
+            foreignField: '_id',
+            as: 'location',
+          },
+        },
+        { $unwind: { path: '$location', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'branches',
+            localField: 'branchId',
+            foreignField: '_id',
+            as: 'branch',
+          },
+        },
+        { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'variants',
+            localField: 'sku',
+            foreignField: 'sku',
+            as: 'variant',
+          },
+        },
+        { $unwind: { path: '$variant', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'products',
+            localField: 'variant.productId',
+            foreignField: '_id',
+            as: 'product',
+          },
+        },
+        { $unwind: { path: '$product', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'brands',
+            localField: 'product.brandId',
+            foreignField: '_id',
+            as: 'brand',
+          },
+        },
+        { $unwind: { path: '$brand', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'sizes',
+            localField: 'variant.sizeId',
+            foreignField: '_id',
+            as: 'size',
+          },
+        },
+        { $unwind: { path: '$size', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'thicknesses',
+            localField: 'variant.thicknessId',
+            foreignField: '_id',
+            as: 'thickness',
+          },
+        },
+        { $unwind: { path: '$thickness', preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            id: { $toString: '$_id' },
+            sku: 1,
+            branchId: { $toString: '$branchId' },
+            branchName: { $ifNull: ['$branch.name', 'Branch'] },
+            branchCode: { $ifNull: ['$branch.code', 'BR'] },
+            stockLocationId: { $toString: '$stockLocationId' },
+            locationName: { $ifNull: ['$location.name', 'Sales Floor'] },
+            locationCode: { $ifNull: ['$location.code', 'LOC'] },
+            locationType: { $ifNull: ['$location.type', 'SALES_FLOOR'] },
+            productName: { $ifNull: ['$product.name', '$sku'] },
+            brandName: { $ifNull: ['$brand.name', 'MoltyFoam'] },
+            sizeLabel: { $ifNull: ['$size.displayLabel', 'Standard'] },
+            thicknessLabel: { $ifNull: ['$thickness.displayLabel', ''] },
+            onHand: { $ifNull: ['$onHand', 0] },
+            reserved: { $ifNull: ['$reserved', 0] },
+            available: {
+              $max: [0, { $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }],
+            },
+            reorderLevel: '$reorderLevel',
+            unitCostPaisa: { $ifNull: ['$variant.purchasePrice', 0] },
+            retailPricePaisa: { $ifNull: ['$variant.retailPrice', 0] },
+          },
+        },
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalStockUnits: { $sum: '$onHand' },
+                  reservedUnits: { $sum: '$reserved' },
+                  availableUnits: { $sum: '$available' },
+                  salableUnits: {
+                    $sum: { $cond: [{ $ne: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
+                  },
+                  damagedStockUnits: {
+                    $sum: { $cond: [{ $eq: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
+                  },
+                  lowStockSKUs: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $gt: ['$available', 0] },
+                            { $ne: ['$reorderLevel', null] },
+                            { $lte: ['$available', '$reorderLevel'] },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  outOfStockSKUs: {
+                    $sum: { $cond: [{ $lte: ['$available', 0] }, 1, 0] },
+                  },
+                  estimatedRetailValuePaisa: {
+                    $sum: { $multiply: ['$onHand', '$retailPricePaisa'] },
+                  },
+                  totalCostValuePaisa: {
+                    $sum: { $multiply: ['$onHand', '$unitCostPaisa'] },
+                  },
+                  valuedUnitsCount: {
+                    $sum: { $cond: [{ $gt: ['$unitCostPaisa', 0] }, '$onHand', 0] },
+                  },
+                  unvaluedUnitsCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $gt: ['$onHand', 0] }, { $lte: ['$unitCostPaisa', 0] }] },
+                        '$onHand',
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            byBranch: [
+              {
+                $group: {
+                  _id: '$branchId',
+                  branchCode: { $first: '$branchCode' },
+                  branchName: { $first: '$branchName' },
+                  totalUnits: { $sum: '$onHand' },
+                  availableUnits: { $sum: '$available' },
+                },
+              },
+              { $sort: { totalUnits: -1 } },
+            ],
+            byLocation: [
+              {
+                $group: {
+                  _id: '$stockLocationId',
+                  branchCode: { $first: '$locationName' },
+                  branchName: { $first: '$locationName' },
+                  locationType: { $first: '$locationType' },
+                  totalUnits: { $sum: '$onHand' },
+                  availableUnits: { $sum: '$available' },
+                },
+              },
+              { $sort: { totalUnits: -1 } },
+            ],
+            byBrand: [
+              { $match: { onHand: { $gt: 0 } } },
+              {
+                $group: {
+                  _id: '$brandName',
+                  brandName: { $first: '$brandName' },
+                  totalUnits: { $sum: '$onHand' },
+                },
+              },
+              { $sort: { totalUnits: -1 } },
+            ],
+            lowStockItems: [
+              {
+                $match: {
+                  $or: [
+                    { available: { $lte: 0 } },
+                    {
+                      $and: [
+                        { reorderLevel: { $ne: null } },
+                        { $expr: { $lte: ['$available', '$reorderLevel'] } },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                $addFields: {
+                  deficit: {
+                    $max: [0, { $subtract: [{ $ifNull: ['$reorderLevel', 0] }, '$available'] }],
+                  },
+                  status: {
+                    $cond: [{ $lte: ['$available', 0] }, 'OUT_OF_STOCK', 'LOW_STOCK'],
+                  },
+                },
+              },
+              { $sort: { available: 1, deficit: -1, sku: 1 } },
+              { $limit: 6 },
+            ],
+          },
+        },
+      ]),
+      StockLocation.countDocuments(locationMatch),
+      StockTransfer.countDocuments({
+        ...transferScope,
+        status: { $in: [TRANSFER_STATUSES.PENDING_APPROVAL, TRANSFER_STATUSES.APPROVED] },
+      }),
+      StockTransfer.find({
+        ...transferScope,
+        status: TRANSFER_STATUSES.DISPATCHED,
+      })
+        .select('items')
+        .lean(),
+      StockMovement.aggregate([
+        {
+          $match: {
+            ...balanceMatch,
+            movementType: {
+              $in: [STOCK_MOVEMENT_TYPES.PURCHASE_RECEIPT, STOCK_MOVEMENT_TYPES.OPENING_BALANCE],
+            },
+            quantityDifference: { $gt: 0 },
+            ...(monthStart || monthEnd
+              ? {
+                  timestamp: {
+                    ...(monthStart ? { $gte: monthStart } : {}),
+                    ...(monthEnd ? { $lt: monthEnd } : {}),
+                  },
+                }
+              : {}),
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalUnits: { $sum: '$quantityDifference' },
+            entries: { $sum: 1 },
+          },
+        },
+      ]),
+      StockMovement.find(balanceMatch)
+        .populate('branchId', 'name code')
+        .populate('stockLocationId', 'name code type')
+        .sort({ timestamp: -1 })
+        .limit(6)
+        .lean(),
+    ]);
+
+    const agg = balanceAgg?.[0] || {};
+    const totals = agg.totals?.[0] || {};
+    const totalUnits = totals.totalStockUnits || 0;
+
+    const brandRaw = agg.byBrand || [];
+    const totalBrandUnits = brandRaw.reduce((sum: number, b: any) => sum + (b.totalUnits || 0), 0);
+    const brandDistribution = brandRaw.slice(0, 6).map((b: any) => ({
+      brandName: b.brandName || 'Other',
+      totalUnits: b.totalUnits || 0,
+      percentage: totalBrandUnits > 0 ? Math.round(((b.totalUnits || 0) / totalBrandUnits) * 100) : 0,
+    }));
+
+    const branchDistribution = (scopedBranchId ? agg.byLocation : agg.byBranch) || [];
+    const inTransitUnits = inTransitTransferDocs.reduce(
+      (sum: number, t: any) => sum + (t.items || []).reduce((s: number, i: any) => s + (i.quantity || 0), 0),
+      0
+    );
+
+    const valuedUnits = totals.valuedUnitsCount || 0;
+    const unvaluedUnitsCount = totals.unvaluedUnitsCount || 0;
+
+    return {
+      scope: scopedBranchId ? 'BRANCH' : 'ALL_BRANCHES',
+      distributionGranularity: scopedBranchId ? 'LOCATION' : 'BRANCH',
+      branchInfo: scopedBranchId && agg.byBranch?.[0]
+        ? { id: agg.byBranch[0]._id, name: agg.byBranch[0].branchName, code: agg.byBranch[0].branchCode }
+        : null,
+      totalStockUnits: totalUnits,
+      reservedUnits: totals.reservedUnits || 0,
+      availableUnits: totals.availableUnits || 0,
+      salableUnits: totals.salableUnits || 0,
+      damagedStockUnits: totals.damagedStockUnits || 0,
+      totalLocations,
+      lowStockSKUs: totals.lowStockSKUs || 0,
+      outOfStockSKUs: totals.outOfStockSKUs || 0,
+      pendingTransfers,
+      inTransitTransfers: inTransitTransferDocs.length,
+      inTransitUnits,
+      stockReceivedThisMonth: receivedMonthAgg?.[0]?.totalUnits || 0,
+      stockReceivedEntriesThisMonth: receivedMonthAgg?.[0]?.entries || 0,
+      estimatedRetailValue: toRupees(totals.estimatedRetailValuePaisa || 0),
+      valuation: isSuperAdmin
+        ? {
+            isValuationAvailable: valuedUnits > 0 || totalUnits === 0,
+            totalValue: toRupees(totals.totalCostValuePaisa || 0),
+            hasUnvaluedItems: unvaluedUnitsCount > 0,
+            unvaluedUnitsCount,
+          }
+        : null,
+      branchDistribution: branchDistribution.map((d: any) => ({
+        id: d._id,
+        branchCode: d.branchCode,
+        branchName: d.branchName,
+        totalUnits: d.totalUnits || 0,
+        availableUnits: d.availableUnits || 0,
+      })),
+      brandDistribution,
+      lowStockItems: (agg.lowStockItems || []).map((item: any) => ({
+        id: item.id,
+        sku: item.sku,
+        productName: item.productName,
+        brandName: item.brandName,
+        sizeLabel: item.sizeLabel,
+        thicknessLabel: item.thicknessLabel,
+        branchName: item.branchName,
+        locationName: item.locationName,
+        onHand: item.onHand,
+        available: item.available,
+        reorderLevel: item.reorderLevel ?? 0,
+        deficit: item.deficit || 0,
+        status: item.status,
+      })),
+      recentMovements: recentMovementDocs.map((m: any) => ({
+        id: m._id?.toString(),
+        movementNumber: m.movementNumber,
+        sku: m.sku,
+        movementType: m.movementType,
+        quantityDifference: m.quantityDifference,
+        previousBalance: m.previousBalance,
+        newBalance: m.newBalance,
+        referenceType: m.referenceType || '',
+        referenceId: m.referenceId || m.movementNumber,
+        reason: m.reason || '',
+        performedBy: m.performedBy || 'System',
+        branchName: m.branchId?.name || m.branchId?.code || 'Branch',
+        locationName: m.stockLocationId?.name || '',
+        timestamp: m.timestamp,
+      })),
     };
   }
 }

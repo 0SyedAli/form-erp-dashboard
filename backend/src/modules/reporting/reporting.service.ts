@@ -21,9 +21,79 @@ import {
   PurchaseReturn,
 } from '../../models/index.js';
 import { resolveDateRange, DateRangePreset } from '../../utils/dateRange.js';
+import { toRupees } from '../../utils/financial.js';
 import { ReportQueryParams } from './reporting.schema.js';
 
 export class ReportingService {
+  private static parseBranchObjectId(branchId?: string): mongoose.Types.ObjectId | undefined {
+    if (!branchId || branchId === 'all' || branchId === 'ALL') return undefined;
+    if (!mongoose.Types.ObjectId.isValid(branchId)) return undefined;
+    return new mongoose.Types.ObjectId(branchId);
+  }
+
+  private static buildFacetSearchStages(
+    search: string | undefined,
+    fields: string[]
+  ): mongoose.PipelineStage.FacetPipelineStage[] {
+    const trimmed = search ? String(search).trim() : '';
+    if (!trimmed) return [];
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = { $regex: escaped, $options: 'i' };
+    return [{ $match: { $or: fields.map((field) => ({ [field]: regex })) } }];
+  }
+
+  /**
+   * Shared aggregation stages to enrich inventory/movement docs with Variant, Product, Brand, Size & Thickness metadata.
+   */
+  private static variantDetailLookupStages(): mongoose.PipelineStage[] {
+    return [
+      {
+        $lookup: {
+          from: 'variants',
+          localField: 'sku',
+          foreignField: 'sku',
+          as: 'variant',
+        },
+      },
+      { $unwind: { path: '$variant', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'products',
+          localField: 'variant.productId',
+          foreignField: '_id',
+          as: 'product',
+        },
+      },
+      { $unwind: { path: '$product', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'brands',
+          localField: 'product.brandId',
+          foreignField: '_id',
+          as: 'brand',
+        },
+      },
+      { $unwind: { path: '$brand', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'sizes',
+          localField: 'variant.sizeId',
+          foreignField: '_id',
+          as: 'size',
+        },
+      },
+      { $unwind: { path: '$size', preserveNullAndEmptyArrays: true } },
+      {
+        $lookup: {
+          from: 'thicknesses',
+          localField: 'variant.thicknessId',
+          foreignField: '_id',
+          as: 'thickness',
+        },
+      },
+      { $unwind: { path: '$thickness', preserveNullAndEmptyArrays: true } },
+    ];
+  }
   /**
    * 1. Super Admin Consolidated Dashboard Metrics
    */
@@ -291,7 +361,7 @@ export class ReportingService {
       outOfStockSkuCount: lowStockAgg?.outOfStockCount || 0,
       activeInTransitTransfers: inTransitTransfers.length,
       inTransitUnits,
-      inventoryValuation: valuationAgg?.totalValuation || 0,
+      inventoryValuation: toRupees(valuationAgg?.totalValuation || 0),
       valuationTitle: 'Estimated Inventory Value — Standard Purchase Cost',
       valuationStatus: 'ESTIMATED_STANDARD_PURCHASE_COST',
       costBasisMethod: 'STANDARD_PURCHASE_COST',
@@ -1283,89 +1353,231 @@ export class ReportingService {
   }
 
   /**
-   * 10. Inventory Summary, Low Stock & Movements
+   * 10. Inventory Summary, Low Stock, Valuation & Turnover Intelligence
    */
   public static async getInventorySummary(query: ReportQueryParams): Promise<any> {
     const filter: any = {};
-    if (query.branchId && query.branchId !== 'all') {
-      filter.branchId = new mongoose.Types.ObjectId(query.branchId);
+    const branchObjId = ReportingService.parseBranchObjectId(query.branchId);
+    if (branchObjId) {
+      filter.branchId = branchObjId;
     }
 
-    const [stockAgg] = await StockBalance.aggregate([
-      { $match: filter },
-      {
-        $group: {
-          _id: null,
-          totalOnHand: { $sum: '$onHand' },
-          totalReserved: { $sum: '$reserved' },
+    const transferMatch: any = { status: { $in: ['DISPATCHED', 'IN_TRANSIT'] } };
+    if (branchObjId) {
+      transferMatch.$or = [{ fromBranchId: branchObjId }, { toBranchId: branchObjId }];
+    }
+
+    const [summaryFacet, inTransitTransfers] = await Promise.all([
+      StockBalance.aggregate([
+        { $match: filter },
+        {
+          $lookup: {
+            from: 'stocklocations',
+            localField: 'stockLocationId',
+            foreignField: '_id',
+            as: 'location',
+          },
         },
-      },
+        { $unwind: { path: '$location', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'variants',
+            localField: 'sku',
+            foreignField: 'sku',
+            as: 'variant',
+          },
+        },
+        { $unwind: { path: '$variant', preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            branchId: 1,
+            sku: 1,
+            onHand: { $ifNull: ['$onHand', 0] },
+            reserved: { $ifNull: ['$reserved', 0] },
+            available: { $max: [0, { $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }] },
+            reorderLevel: '$reorderLevel',
+            locationType: '$location.type',
+            retailPricePaisa: { $ifNull: ['$variant.retailPrice', 0] },
+          },
+        },
+        {
+          $facet: {
+            totals: [
+              {
+                $group: {
+                  _id: null,
+                  totalOnHand: { $sum: '$onHand' },
+                  totalReserved: { $sum: '$reserved' },
+                  totalAvailable: { $sum: '$available' },
+                  salableUnits: {
+                    $sum: { $cond: [{ $ne: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
+                  },
+                  quarantinedUnits: {
+                    $sum: { $cond: [{ $eq: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
+                  },
+                  estimatedRetailValuePaisa: {
+                    $sum: { $multiply: ['$onHand', '$retailPricePaisa'] },
+                  },
+                  skus: { $addToSet: '$sku' },
+                  outOfStockCount: {
+                    $sum: { $cond: [{ $lte: ['$available', 0] }, 1, 0] },
+                  },
+                  lowStockCount: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $gt: ['$available', 0] },
+                            { $ne: ['$reorderLevel', null] },
+                            { $lte: ['$available', '$reorderLevel'] },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  notConfiguredCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $gt: ['$available', 0] }, { $eq: ['$reorderLevel', null] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            byBranch: [
+              {
+                $group: {
+                  _id: '$branchId',
+                  onHand: { $sum: '$onHand' },
+                  reserved: { $sum: '$reserved' },
+                  available: { $sum: '$available' },
+                  skus: { $addToSet: '$sku' },
+                  estimatedRetailValuePaisa: { $sum: { $multiply: ['$onHand', '$retailPricePaisa'] } },
+                  outOfStockCount: { $sum: { $cond: [{ $lte: ['$available', 0] }, 1, 0] } },
+                  lowStockCount: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $gt: ['$available', 0] },
+                            { $ne: ['$reorderLevel', null] },
+                            { $lte: ['$available', '$reorderLevel'] },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                },
+              },
+              {
+                $lookup: {
+                  from: 'branches',
+                  localField: '_id',
+                  foreignField: '_id',
+                  as: 'branch',
+                },
+              },
+              { $unwind: '$branch' },
+              {
+                $project: {
+                  branchId: '$_id',
+                  branchName: '$branch.name',
+                  branchCode: '$branch.code',
+                  shopNumber: '$branch.shopNumber',
+                  onHand: 1,
+                  reserved: 1,
+                  available: 1,
+                  skuCount: { $size: '$skus' },
+                  estimatedRetailValuePaisa: 1,
+                  outOfStockCount: 1,
+                  lowStockCount: 1,
+                  _id: 0,
+                },
+              },
+              { $sort: { onHand: -1 } },
+            ],
+          },
+        },
+      ]),
+      StockTransfer.find(transferMatch).select('items').lean(),
     ]);
 
-    const totalOnHand = stockAgg?.totalOnHand || 0;
-    const totalReserved = stockAgg?.totalReserved || 0;
-    const totalAvailable = Math.max(0, totalOnHand - totalReserved);
-
-    // Stock by branch
-    const byBranch = await StockBalance.aggregate([
-      { $match: filter },
-      {
-        $group: {
-          _id: '$branchId',
-          onHand: { $sum: '$onHand' },
-          reserved: { $sum: '$reserved' },
-        },
-      },
-      {
-        $lookup: {
-          from: 'branches',
-          localField: '_id',
-          foreignField: '_id',
-          as: 'branch',
-        },
-      },
-      { $unwind: '$branch' },
-      {
-        $project: {
-          branchId: '$_id',
-          branchName: '$branch.name',
-          shopNumber: '$branch.shopNumber',
-          onHand: 1,
-          reserved: 1,
-          available: { $subtract: ['$onHand', '$reserved'] },
-          _id: 0,
-        },
-      },
-    ]);
+    const totals = summaryFacet?.[0]?.totals?.[0] || {};
+    const byBranchRaw = summaryFacet?.[0]?.byBranch || [];
+    const inTransitUnits = inTransitTransfers.reduce(
+      (sum, t: any) => sum + (t.items || []).reduce((s: number, i: any) => s + (i.quantity || 0), 0),
+      0
+    );
 
     return {
-      totalOnHand,
-      totalReserved,
-      totalAvailable,
-      byBranch,
+      totalOnHand: totals.totalOnHand || 0,
+      totalReserved: totals.totalReserved || 0,
+      totalAvailable: totals.totalAvailable || 0,
+      salableUnits: totals.salableUnits || 0,
+      quarantinedUnits: totals.quarantinedUnits || 0,
+      totalSkusCount: totals.skus?.length || 0,
+      outOfStockCount: totals.outOfStockCount || 0,
+      lowStockCount: totals.lowStockCount || 0,
+      notConfiguredCount: totals.notConfiguredCount || 0,
+      estimatedRetailValue: toRupees(totals.estimatedRetailValuePaisa || 0),
+      inTransitTransfersCount: inTransitTransfers.length,
+      inTransitUnits,
+      byBranch: byBranchRaw.map((b: any) => ({
+        branchId: b.branchId?.toString(),
+        branchName: b.branchName,
+        branchCode: b.branchCode,
+        shopNumber: b.shopNumber,
+        onHand: b.onHand || 0,
+        reserved: b.reserved || 0,
+        available: b.available || 0,
+        skuCount: b.skuCount || 0,
+        outOfStockCount: b.outOfStockCount || 0,
+        lowStockCount: b.lowStockCount || 0,
+        estimatedRetailValue: toRupees(b.estimatedRetailValuePaisa || 0),
+      })),
     };
   }
 
   public static async getInventoryLowStock(query: ReportQueryParams): Promise<any> {
     const filter: any = {};
-    if (query.branchId && query.branchId !== 'all') {
-      filter.branchId = new mongoose.Types.ObjectId(query.branchId);
+    const branchObjId = ReportingService.parseBranchObjectId(query.branchId);
+    if (branchObjId) {
+      filter.branchId = branchObjId;
     }
 
-    const lowStockItems = await StockBalance.aggregate([
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
+    const skip = (page - 1) * limit;
+    const statusFilter = query.status && query.status !== 'ALL' ? String(query.status).toUpperCase() : undefined;
+
+    const itemMatchStages: mongoose.PipelineStage.FacetPipelineStage[] = [
+      ...(statusFilter ? [{ $match: { status: statusFilter } }] : []),
+      ...ReportingService.buildFacetSearchStages(query.search, ['sku', 'productName', 'brandName', 'branchName']),
+    ];
+
+    const [facetRes] = await StockBalance.aggregate([
       { $match: filter },
       {
         $project: {
           branchId: 1,
           stockLocationId: 1,
           sku: 1,
-          onHand: 1,
-          reserved: 1,
+          onHand: { $ifNull: ['$onHand', 0] },
+          reserved: { $ifNull: ['$reserved', 0] },
           reorderLevel: 1,
-          available: { $subtract: ['$onHand', '$reserved'] },
+          available: {
+            $max: [0, { $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }],
+          },
           status: {
             $cond: [
-              { $lte: [{ $subtract: ['$onHand', '$reserved'] }, 0] },
+              { $lte: [{ $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }, 0] },
               'OUT_OF_STOCK',
               {
                 $cond: [
@@ -1373,7 +1585,7 @@ export class ReportingService {
                   'NOT_CONFIGURED',
                   {
                     $cond: [
-                      { $lte: [{ $subtract: ['$onHand', '$reserved'] }, '$reorderLevel'] },
+                      { $lte: [{ $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }, '$reorderLevel'] },
                       'LOW_STOCK',
                       'NORMAL',
                     ],
@@ -1400,39 +1612,123 @@ export class ReportingService {
       { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
       {
         $lookup: {
-          from: 'variants',
-          localField: 'sku',
-          foreignField: 'sku',
-          as: 'variant',
+          from: 'stocklocations',
+          localField: 'stockLocationId',
+          foreignField: '_id',
+          as: 'location',
         },
       },
-      { $unwind: { path: '$variant', preserveNullAndEmptyArrays: true } },
+      { $unwind: { path: '$location', preserveNullAndEmptyArrays: true } },
+      ...ReportingService.variantDetailLookupStages(),
       {
         $project: {
+          id: { $toString: '$_id' },
           sku: 1,
-          branchName: '$branch.name',
+          branchId: { $toString: '$branchId' },
+          branchName: { $ifNull: ['$branch.name', 'Branch'] },
+          branchCode: { $ifNull: ['$branch.code', ''] },
+          locationName: { $ifNull: ['$location.name', ''] },
+          locationType: { $ifNull: ['$location.type', ''] },
+          productName: { $ifNull: ['$product.name', '$sku'] },
+          brandName: { $ifNull: ['$brand.name', 'MoltyFoam'] },
+          sizeLabel: { $ifNull: ['$size.displayLabel', 'Standard'] },
+          thicknessLabel: { $ifNull: ['$thickness.displayLabel', ''] },
           onHand: 1,
           reserved: 1,
           available: 1,
-          reorderLevel: 1,
+          reorderLevel: { $ifNull: ['$reorderLevel', 0] },
+          hasReorderLevel: { $ne: ['$reorderLevel', null] },
+          deficit: {
+            $max: [
+              0,
+              {
+                $subtract: [
+                  { $ifNull: ['$reorderLevel', 0] },
+                  '$available',
+                ],
+              },
+            ],
+          },
           status: 1,
           isOutOfStock: { $lte: ['$available', 0] },
           _id: 0,
         },
       },
-      { $sort: { available: 1 } },
-      { $limit: query.limit || 50 },
+      {
+        $facet: {
+          counts: [
+            {
+              $group: {
+                _id: null,
+                totalAlerts: { $sum: 1 },
+                outOfStockCount: { $sum: { $cond: [{ $eq: ['$status', 'OUT_OF_STOCK'] }, 1, 0] } },
+                lowStockCount: { $sum: { $cond: [{ $eq: ['$status', 'LOW_STOCK'] }, 1, 0] } },
+                notConfiguredCount: { $sum: { $cond: [{ $eq: ['$status', 'NOT_CONFIGURED'] }, 1, 0] } },
+                totalDeficitUnits: { $sum: '$deficit' },
+              },
+            },
+          ],
+          items: [
+            ...itemMatchStages,
+            { $sort: { available: 1, deficit: -1, sku: 1 } },
+            { $skip: skip },
+            { $limit: limit },
+          ],
+          filteredTotal: [
+            ...itemMatchStages,
+            { $count: 'count' },
+          ],
+        },
+      },
     ]);
 
+    const counts = facetRes?.counts?.[0] || {};
+    const items = facetRes?.items || [];
+    const totalCount = facetRes?.filteredTotal?.[0]?.count || 0;
+
     return {
-      lowStockCount: lowStockItems.length,
-      items: lowStockItems,
+      lowStockCount: (counts.outOfStockCount || 0) + (counts.lowStockCount || 0),
+      totalAlerts: counts.totalAlerts || 0,
+      summary: {
+        totalAlerts: counts.totalAlerts || 0,
+        outOfStockCount: counts.outOfStockCount || 0,
+        lowStockCount: counts.lowStockCount || 0,
+        notConfiguredCount: counts.notConfiguredCount || 0,
+        totalDeficitUnits: counts.totalDeficitUnits || 0,
+      },
+      pagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages: Math.ceil(totalCount / limit) || 1,
+      },
+      items,
     };
   }
 
-  public static async getInventoryValuation(): Promise<any> {
-    const valAgg = await StockBalance.aggregate([
-      { $match: { onHand: { $gt: 0 } } },
+  public static async getInventoryValuation(query: Partial<ReportQueryParams> = {}): Promise<any> {
+    const matchFilter: any = { onHand: { $gt: 0 } };
+    const branchObjId = ReportingService.parseBranchObjectId(query.branchId);
+    if (branchObjId) {
+      matchFilter.branchId = branchObjId;
+    }
+
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
+    const skip = (page - 1) * limit;
+    const costStatus = query.costStatus ? String(query.costStatus).toLowerCase() : 'all';
+
+    const itemMatchStages: mongoose.PipelineStage.FacetPipelineStage[] = [
+      ...(costStatus === 'valued'
+        ? [{ $match: { hasCost: true } }]
+        : costStatus === 'unvalued'
+        ? [{ $match: { hasCost: false } }]
+        : []),
+      ...ReportingService.buildFacetSearchStages(query.search, ['sku', 'productName', 'brandName', 'branchName']),
+    ];
+
+    const [facetRes] = await StockBalance.aggregate([
+      { $match: matchFilter },
       {
         $lookup: {
           from: 'stocklocations',
@@ -1444,113 +1740,352 @@ export class ReportingService {
       { $unwind: { path: '$location', preserveNullAndEmptyArrays: true } },
       {
         $lookup: {
-          from: 'variants',
-          localField: 'sku',
-          foreignField: 'sku',
-          as: 'variant',
+          from: 'branches',
+          localField: 'branchId',
+          foreignField: '_id',
+          as: 'branch',
         },
       },
-      { $unwind: { path: '$variant', preserveNullAndEmptyArrays: true } },
+      { $unwind: { path: '$branch', preserveNullAndEmptyArrays: true } },
+      ...ReportingService.variantDetailLookupStages(),
       {
-        $group: {
-          _id: null,
-          totalUnits: { $sum: '$onHand' },
-          totalValuation: {
-            $sum: {
-              $multiply: ['$onHand', { $ifNull: ['$variant.purchasePrice', 0] }],
-            },
+        $project: {
+          id: { $toString: '$_id' },
+          sku: 1,
+          branchId: { $toString: '$branchId' },
+          branchName: { $ifNull: ['$branch.name', 'Branch'] },
+          branchCode: { $ifNull: ['$branch.code', ''] },
+          shopNumber: { $ifNull: ['$branch.shopNumber', ''] },
+          locationName: { $ifNull: ['$location.name', 'Main'] },
+          locationType: { $ifNull: ['$location.type', 'SALES_FLOOR'] },
+          productName: { $ifNull: ['$product.name', '$sku'] },
+          brandName: { $ifNull: ['$brand.name', 'MoltyFoam'] },
+          sizeLabel: { $ifNull: ['$size.displayLabel', 'Standard'] },
+          thicknessLabel: { $ifNull: ['$thickness.displayLabel', ''] },
+          onHand: { $ifNull: ['$onHand', 0] },
+          reserved: { $ifNull: ['$reserved', 0] },
+          available: { $max: [0, { $subtract: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$reserved', 0] }] }] },
+          unitCostPaisa: { $ifNull: ['$variant.purchasePrice', 0] },
+          retailPricePaisa: { $ifNull: ['$variant.retailPrice', 0] },
+          hasCost: { $gt: [{ $ifNull: ['$variant.purchasePrice', 0] }, 0] },
+          totalValuePaisa: {
+            $multiply: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$variant.purchasePrice', 0] }],
           },
-          salableUnits: {
-            $sum: {
-              $cond: [{ $ne: ['$location.type', 'RETURNS_DAMAGED'] }, '$onHand', 0],
-            },
+          totalRetailValuePaisa: {
+            $multiply: [{ $ifNull: ['$onHand', 0] }, { $ifNull: ['$variant.retailPrice', 0] }],
           },
-          salableValuation: {
-            $sum: {
-              $cond: [
-                { $ne: ['$location.type', 'RETURNS_DAMAGED'] },
-                { $multiply: ['$onHand', { $ifNull: ['$variant.purchasePrice', 0] }] },
-                0,
-              ],
-            },
-          },
-          quarantinedUnits: {
-            $sum: {
-              $cond: [{ $eq: ['$location.type', 'RETURNS_DAMAGED'] }, '$onHand', 0],
-            },
-          },
-          quarantinedValuation: {
-            $sum: {
-              $cond: [
-                { $eq: ['$location.type', 'RETURNS_DAMAGED'] },
-                { $multiply: ['$onHand', { $ifNull: ['$variant.purchasePrice', 0] }] },
-                0,
-              ],
-            },
-          },
-          skusCount: { $addToSet: '$sku' },
-          missingCostCount: {
-            $sum: {
-              $cond: [
-                {
-                  $or: [
-                    { $eq: [{ $ifNull: ['$variant.purchasePrice', 0] }, 0] },
-                    { $eq: [{ $ifNull: ['$variant', null] }, null] },
-                  ],
+          _id: 0,
+        },
+      },
+      {
+        $facet: {
+          summary: [
+            {
+              $group: {
+                _id: null,
+                totalUnits: { $sum: '$onHand' },
+                totalValuationPaisa: { $sum: '$totalValuePaisa' },
+                totalRetailValuePaisa: { $sum: '$totalRetailValuePaisa' },
+                salableUnits: {
+                  $sum: { $cond: [{ $ne: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
                 },
-                1,
-                0,
-              ],
+                salableValuationPaisa: {
+                  $sum: {
+                    $cond: [{ $ne: ['$locationType', 'RETURNS_DAMAGED'] }, '$totalValuePaisa', 0],
+                  },
+                },
+                quarantinedUnits: {
+                  $sum: { $cond: [{ $eq: ['$locationType', 'RETURNS_DAMAGED'] }, '$onHand', 0] },
+                },
+                quarantinedValuationPaisa: {
+                  $sum: {
+                    $cond: [{ $eq: ['$locationType', 'RETURNS_DAMAGED'] }, '$totalValuePaisa', 0],
+                  },
+                },
+                valuedUnits: { $sum: { $cond: ['$hasCost', '$onHand', 0] } },
+                unvaluedUnits: { $sum: { $cond: ['$hasCost', 0, '$onHand'] } },
+                valuedSkusCount: { $sum: { $cond: ['$hasCost', 1, 0] } },
+                missingCostCount: { $sum: { $cond: ['$hasCost', 0, 1] } },
+                skusCount: { $addToSet: '$sku' },
+              },
             },
-          },
+          ],
+          byBranch: [
+            {
+              $group: {
+                _id: '$branchId',
+                branchName: { $first: '$branchName' },
+                branchCode: { $first: '$branchCode' },
+                shopNumber: { $first: '$shopNumber' },
+                units: { $sum: '$onHand' },
+                valuationPaisa: { $sum: '$totalValuePaisa' },
+                retailValuePaisa: { $sum: '$totalRetailValuePaisa' },
+                skus: { $addToSet: '$sku' },
+                missingCostCount: { $sum: { $cond: ['$hasCost', 0, 1] } },
+              },
+            },
+            { $sort: { valuationPaisa: -1, units: -1 } },
+          ],
+          items: [
+            ...itemMatchStages,
+            { $sort: { totalValuePaisa: -1, onHand: -1, sku: 1 } },
+            { $skip: skip },
+            { $limit: limit },
+          ],
+          filteredTotal: [
+            ...itemMatchStages,
+            { $count: 'count' },
+          ],
         },
       },
     ]);
 
-    const res = valAgg[0] || {};
+    const res = facetRes?.summary?.[0] || {};
+    const byBranchRaw = facetRes?.byBranch || [];
+    const itemsRaw = facetRes?.items || [];
+    const totalCount = facetRes?.filteredTotal?.[0]?.count || 0;
+
     return {
       metricName: 'Estimated Inventory Value — Standard Purchase Cost',
       totalUnits: res.totalUnits || 0,
-      totalValuation: res.totalValuation || 0,
+      totalValuation: toRupees(res.totalValuationPaisa || 0),
+      totalRetailValue: toRupees(res.totalRetailValuePaisa || 0),
       salableUnits: res.salableUnits || 0,
-      salableValuation: res.salableValuation || 0,
+      salableValuation: toRupees(res.salableValuationPaisa || 0),
       quarantinedUnits: res.quarantinedUnits || 0,
-      quarantinedValuation: res.quarantinedValuation || 0,
+      quarantinedValuation: toRupees(res.quarantinedValuationPaisa || 0),
+      valuedUnits: res.valuedUnits || 0,
+      unvaluedUnits: res.unvaluedUnits || 0,
+      valuedRecordsCount: res.valuedSkusCount || 0,
       uniqueSkusCount: res.skusCount?.length || 0,
       missingCostSkusCount: res.missingCostCount || 0,
       costBasisMethod: 'PURCHASE_PRICE_SNAPSHOT',
       valuationStatus: (res.missingCostCount || 0) > 0 ? 'PARTIAL_COST_BASIS' : 'VERIFIED_COST_BASIS',
+      byBranch: byBranchRaw.map((b: any) => ({
+        branchId: b._id,
+        branchName: b.branchName,
+        branchCode: b.branchCode,
+        shopNumber: b.shopNumber,
+        units: b.units || 0,
+        skuCount: b.skus?.length || 0,
+        valuation: toRupees(b.valuationPaisa || 0),
+        retailValue: toRupees(b.retailValuePaisa || 0),
+        missingCostCount: b.missingCostCount || 0,
+      })),
+      items: itemsRaw.map((item: any) => ({
+        id: item.id,
+        sku: item.sku,
+        productName: item.productName,
+        brandName: item.brandName,
+        sizeLabel: item.sizeLabel,
+        thicknessLabel: item.thicknessLabel,
+        branchId: item.branchId,
+        branchName: item.branchName,
+        branchCode: item.branchCode,
+        locationName: item.locationName,
+        locationType: item.locationType,
+        onHand: item.onHand,
+        reserved: item.reserved,
+        available: item.available,
+        unitCost: toRupees(item.unitCostPaisa || 0),
+        totalValue: toRupees(item.totalValuePaisa || 0),
+        retailPrice: toRupees(item.retailPricePaisa || 0),
+        totalRetailValue: toRupees(item.totalRetailValuePaisa || 0),
+        hasCost: Boolean(item.hasCost),
+      })),
+      pagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages: Math.ceil(totalCount / limit) || 1,
+      },
     };
   }
 
   public static async getInventoryMovements(query: ReportQueryParams): Promise<any> {
     const filter: any = {};
-    if (query.branchId && query.branchId !== 'all') {
-      filter.branchId = new mongoose.Types.ObjectId(query.branchId);
+    const branchObjId = ReportingService.parseBranchObjectId(query.branchId);
+    if (branchObjId) {
+      filter.branchId = branchObjId;
     }
     if (query.sku) {
       filter.sku = query.sku.toUpperCase().trim();
     }
+    if (query.movementType && query.movementType !== 'all') {
+      filter.movementType = query.movementType;
+    }
 
-    const { start, end } = resolveDateRange(query.preset, query.startDate, query.endDate);
+    const { start, end, label, preset } = resolveDateRange(query.preset, query.startDate, query.endDate);
     if (start || end) {
       filter.timestamp = {};
       if (start) filter.timestamp.$gte = start;
       if (end) filter.timestamp.$lt = end;
     }
 
-    const page = query.page || 1;
-    const limit = query.limit || 20;
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
     const skip = (page - 1) * limit;
+    const searchTerm = query.search ? String(query.search).trim() : '';
 
-    const [movements, totalCount] = await Promise.all([
-      StockMovement.find(filter).sort({ timestamp: -1 }).skip(skip).limit(limit).lean(),
-      StockMovement.countDocuments(filter),
+    const rawFilter: any = { ...filter };
+    if (searchTerm) {
+      const escaped = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = { $regex: escaped, $options: 'i' };
+      rawFilter.$or = [
+        { sku: regex },
+        { movementNumber: regex },
+        { referenceId: regex },
+        { reason: regex },
+      ];
+    }
+
+    const velocitySearchStages = ReportingService.buildFacetSearchStages(query.search, [
+      'sku',
+      'productName',
+      'brandName',
     ]);
 
+    const [movements, totalCount, velocityFacet] = await Promise.all([
+      StockMovement.find(rawFilter)
+        .populate('branchId', 'name code shopNumber')
+        .populate('stockLocationId', 'name code type')
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      StockMovement.countDocuments(rawFilter),
+      StockMovement.aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: '$sku',
+            movementCount: { $sum: 1 },
+            unitsIn: {
+              $sum: { $cond: [{ $gt: ['$quantityDifference', 0] }, '$quantityDifference', 0] },
+            },
+            unitsOut: {
+              $sum: {
+                $cond: [{ $lt: ['$quantityDifference', 0] }, { $abs: '$quantityDifference' }, 0],
+              },
+            },
+            salesUnits: {
+              $sum: {
+                $cond: [
+                  { $in: ['$movementType', ['SALE_DEDUCTION', 'INTER_BRANCH_SALE']] },
+                  { $abs: '$quantityDifference' },
+                  0,
+                ],
+              },
+            },
+            transferUnits: {
+              $sum: {
+                $cond: [
+                  { $in: ['$movementType', ['TRANSFER_IN', 'TRANSFER_OUT']] },
+                  { $abs: '$quantityDifference' },
+                  0,
+                ],
+              },
+            },
+            totalQuantityMoved: { $sum: { $abs: '$quantityDifference' } },
+            netChange: { $sum: '$quantityDifference' },
+            lastMovedAt: { $max: '$timestamp' },
+          },
+        },
+        {
+          $project: {
+            sku: '$_id',
+            movementCount: 1,
+            unitsIn: 1,
+            unitsOut: 1,
+            salesUnits: 1,
+            transferUnits: 1,
+            totalQuantityMoved: 1,
+            netChange: 1,
+            lastMovedAt: 1,
+            _id: 0,
+          },
+        },
+        ...ReportingService.variantDetailLookupStages(),
+        {
+          $project: {
+            sku: 1,
+            productName: { $ifNull: ['$product.name', '$sku'] },
+            brandName: { $ifNull: ['$brand.name', 'MoltyFoam'] },
+            sizeLabel: { $ifNull: ['$size.displayLabel', 'Standard'] },
+            thicknessLabel: { $ifNull: ['$thickness.displayLabel', ''] },
+            movementCount: 1,
+            unitsIn: 1,
+            unitsOut: 1,
+            salesUnits: 1,
+            transferUnits: 1,
+            totalQuantityMoved: 1,
+            netChange: 1,
+            lastMovedAt: 1,
+          },
+        },
+        {
+          $facet: {
+            summary: [
+              {
+                $group: {
+                  _id: null,
+                  uniqueSkusMoved: { $sum: 1 },
+                  totalTransactions: { $sum: '$movementCount' },
+                  totalUnitsIn: { $sum: '$unitsIn' },
+                  totalUnitsOut: { $sum: '$unitsOut' },
+                  totalSalesUnits: { $sum: '$salesUnits' },
+                  totalQuantityMoved: { $sum: '$totalQuantityMoved' },
+                },
+              },
+            ],
+            topMoving: [
+              ...velocitySearchStages,
+              {
+                $sort:
+                  query.sortBy === 'activity'
+                    ? { totalQuantityMoved: -1, movementCount: -1, sku: 1 }
+                    : { salesUnits: -1, unitsOut: -1, movementCount: -1, totalQuantityMoved: -1, sku: 1 },
+              },
+              { $skip: skip },
+              { $limit: limit },
+            ],
+            topMovingTotal: [
+              ...velocitySearchStages,
+              { $count: 'count' },
+            ],
+          },
+        },
+      ]),
+    ]);
+
+    const velSummary = velocityFacet?.[0]?.summary?.[0] || {};
+    const topMovingSkus = velocityFacet?.[0]?.topMoving || [];
+    const topMovingCount = velocityFacet?.[0]?.topMovingTotal?.[0]?.count || 0;
+
     return {
-      pagination: { page, limit, totalCount, totalPages: Math.ceil(totalCount / limit) },
-      movements,
+      period: { preset, label, start, end },
+      pagination: { page, limit, totalCount, totalPages: Math.ceil(totalCount / limit) || 1 },
+      turnoverPagination: {
+        page,
+        limit,
+        totalCount: topMovingCount,
+        totalPages: Math.ceil(topMovingCount / limit) || 1,
+      },
+      summary: {
+        uniqueSkusMoved: velSummary.uniqueSkusMoved || 0,
+        totalTransactions: velSummary.totalTransactions || 0,
+        totalUnitsIn: velSummary.totalUnitsIn || 0,
+        totalUnitsOut: velSummary.totalUnitsOut || 0,
+        totalSalesUnits: velSummary.totalSalesUnits || 0,
+        totalQuantityMoved: velSummary.totalQuantityMoved || 0,
+      },
+      topMovingSkus,
+      movements: movements.map((m: any) => ({
+        ...m,
+        id: m._id?.toString(),
+        branchName: m.branchId?.name || m.branchId?.code || 'Branch',
+        locationName: m.stockLocationId?.name || '',
+      })),
     };
   }
 

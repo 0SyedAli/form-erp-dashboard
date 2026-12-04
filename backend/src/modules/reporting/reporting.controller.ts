@@ -204,7 +204,7 @@ export class ReportingController {
       if (user.role !== 'SUPER_ADMIN') {
         throw new AppError('Inventory valuation is restricted to Super Admin.', 403, 'FORBIDDEN');
       }
-      const data = await ReportingService.getInventoryValuation();
+      const data = await ReportingService.getInventoryValuation(req.query as any);
       sendSuccess(res, data);
     } catch (error: any) {
       sendError(res, error.message || 'Failed to load inventory valuation.', error.statusCode || 500, error.code);

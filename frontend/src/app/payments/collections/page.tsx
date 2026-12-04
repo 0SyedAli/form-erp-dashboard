@@ -135,22 +135,29 @@ function CollectionsContent() {
     if (!selectedCustomerId) return [];
     if (isBackendMode) {
       const list = customerOutstandingData?.invoices || [];
-      return list.filter((inv) => !targetInvoiceId || (inv.id || inv._id) === targetInvoiceId).map((inv: any) => ({
-        id: inv.id || inv._id,
-        invoiceNumber: inv.invoiceNumber,
-        customerId: selectedCustomerId,
-        branchId: inv.branchId || inv.sourceBranchId,
-        amountDue: Number(inv.balanceDue ?? inv.amountDue ?? 0),
-        totalAmount: Number(inv.totalAmount ?? 0),
-        netAmount: Number(inv.totalAmount ?? 0),
-        paidAmount: Number(inv.paidAmount ?? 0),
-        amountPaid: Number(inv.paidAmount ?? 0),
-        saleType: inv.saleType || 'RETAIL',
-        dueDate: inv.dueDate,
-        paymentStatus: Number(inv.balanceDue ?? 0) === 0 ? 'PAID' : 'PARTIAL',
-        date: inv.invoiceDate || inv.date || inv.createdAt,
-        branchName: inv.branchName || 'Branch',
-      }));
+      return list.filter((inv) => !targetInvoiceId || (inv.id || inv._id) === targetInvoiceId).map((inv) => {
+        const amountDue = Number(inv.balanceDue ?? inv.amountDue ?? 0);
+        const paidAmount = Number(inv.paidAmount ?? inv.amountPaid ?? 0);
+        const totalAmount = Number(
+          inv.netAmount ?? inv.totalAmount ?? inv.total ?? inv.grandTotal ?? (paidAmount + amountDue)
+        );
+        return {
+          id: inv.id || inv._id,
+          invoiceNumber: inv.invoiceNumber,
+          customerId: selectedCustomerId,
+          branchId: inv.branchId || inv.sourceBranchId,
+          amountDue,
+          totalAmount,
+          netAmount: totalAmount,
+          paidAmount,
+          amountPaid: paidAmount,
+          saleType: inv.saleType || 'RETAIL',
+          dueDate: inv.dueDate,
+          paymentStatus: amountDue === 0 ? 'PAID' : 'PARTIAL',
+          date: inv.invoiceDate || inv.date || inv.createdAt,
+          branchName: inv.branchName || 'Branch',
+        };
+      });
     }
     return demoInvoices.filter(
       (inv) =>

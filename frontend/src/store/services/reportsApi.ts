@@ -15,8 +15,190 @@ export interface ReportQueryParams {
   endDate?: string;
   branchId?: string;
   supplierId?: string;
+  search?: string;
+  status?: string;
+  costStatus?: string;
+  movementType?: string;
+  sortBy?: 'sold' | 'activity';
+  sku?: string;
   limit?: number;
   page?: number;
+}
+
+export interface ReportPaginationMeta {
+  page: number;
+  limit: number;
+  totalCount: number;
+  totalPages: number;
+}
+
+export interface InventorySummaryReportData {
+  totalOnHand: number;
+  totalReserved: number;
+  totalAvailable: number;
+  salableUnits?: number;
+  quarantinedUnits?: number;
+  totalSkusCount?: number;
+  outOfStockCount?: number;
+  lowStockCount?: number;
+  notConfiguredCount?: number;
+  estimatedRetailValue?: number;
+  inTransitTransfersCount?: number;
+  inTransitUnits?: number;
+  byBranch: Array<{
+    branchId: string;
+    branchName: string;
+    branchCode?: string;
+    shopNumber?: string;
+    onHand: number;
+    reserved: number;
+    available: number;
+    skuCount?: number;
+    outOfStockCount?: number;
+    lowStockCount?: number;
+    estimatedRetailValue?: number;
+  }>;
+}
+
+export interface InventoryValuationItem {
+  id: string;
+  sku: string;
+  productName: string;
+  brandName: string;
+  sizeLabel: string;
+  thicknessLabel: string;
+  branchId: string;
+  branchName: string;
+  branchCode: string;
+  locationName: string;
+  locationType: string;
+  onHand: number;
+  reserved: number;
+  available: number;
+  unitCost: number;
+  totalValue: number;
+  retailPrice: number;
+  totalRetailValue: number;
+  hasCost: boolean;
+}
+
+export interface InventoryValuationData {
+  metricName: string;
+  totalUnits: number;
+  totalValuation: number;
+  totalRetailValue?: number;
+  salableUnits: number;
+  salableValuation: number;
+  quarantinedUnits: number;
+  quarantinedValuation: number;
+  valuedUnits?: number;
+  unvaluedUnits?: number;
+  valuedRecordsCount?: number;
+  uniqueSkusCount: number;
+  missingCostSkusCount: number;
+  costBasisMethod: string;
+  valuationStatus: string;
+  byBranch?: Array<{
+    branchId: string;
+    branchName: string;
+    branchCode: string;
+    shopNumber: string;
+    units: number;
+    skuCount: number;
+    valuation: number;
+    retailValue: number;
+    missingCostCount: number;
+  }>;
+  items?: InventoryValuationItem[];
+  pagination?: ReportPaginationMeta;
+}
+
+export interface InventoryLowStockItem {
+  id: string;
+  sku: string;
+  branchId: string;
+  branchName: string;
+  branchCode: string;
+  locationName: string;
+  locationType: string;
+  productName: string;
+  brandName: string;
+  sizeLabel: string;
+  thicknessLabel: string;
+  onHand: number;
+  reserved: number;
+  available: number;
+  reorderLevel: number;
+  hasReorderLevel: boolean;
+  deficit: number;
+  status: 'OUT_OF_STOCK' | 'LOW_STOCK' | 'NOT_CONFIGURED';
+  isOutOfStock: boolean;
+}
+
+export interface InventoryLowStockData {
+  lowStockCount: number;
+  totalAlerts?: number;
+  summary?: {
+    totalAlerts: number;
+    outOfStockCount: number;
+    lowStockCount: number;
+    notConfiguredCount: number;
+    totalDeficitUnits: number;
+  };
+  pagination?: ReportPaginationMeta;
+  items: InventoryLowStockItem[];
+}
+
+export interface InventoryTurnoverSku {
+  sku: string;
+  productName: string;
+  brandName: string;
+  sizeLabel: string;
+  thicknessLabel: string;
+  movementCount: number;
+  unitsIn: number;
+  unitsOut: number;
+  salesUnits: number;
+  transferUnits: number;
+  totalQuantityMoved: number;
+  netChange: number;
+  lastMovedAt: string;
+}
+
+export interface InventoryMovementsReportData {
+  period?: {
+    preset: DatePreset;
+    label: string;
+    start?: string;
+    end?: string;
+  };
+  pagination: ReportPaginationMeta;
+  turnoverPagination?: ReportPaginationMeta;
+  summary?: {
+    uniqueSkusMoved: number;
+    totalTransactions: number;
+    totalUnitsIn: number;
+    totalUnitsOut: number;
+    totalSalesUnits: number;
+    totalQuantityMoved: number;
+  };
+  topMovingSkus?: InventoryTurnoverSku[];
+  movements: Array<{
+    id: string;
+    movementNumber: string;
+    sku: string;
+    movementType: string;
+    quantityDifference: number;
+    previousBalance: number;
+    newBalance: number;
+    referenceType?: string;
+    referenceId?: string;
+    reason?: string;
+    performedBy: string;
+    timestamp: string;
+    branchName?: string;
+    locationName?: string;
+  }>;
 }
 
 export interface AdminDashboardData {
@@ -291,36 +473,43 @@ export const reportsApi = createApi({
     }),
 
     // 4. Inventory Reports
-    getInventorySummary: builder.query<any, ReportQueryParams | void>({
+    getInventorySummary: builder.query<InventorySummaryReportData, ReportQueryParams | void>({
       query: (params) => ({
         url: '/reports/inventory/summary',
         params: params || {},
       }),
-      transformResponse: (res: any) => res.data,
+      transformResponse: (res: { data: InventorySummaryReportData }) => res.data,
+      keepUnusedDataFor: 120,
       providesTags: ['Reports'],
     }),
 
-    getInventoryLowStock: builder.query<any, ReportQueryParams | void>({
+    getInventoryLowStock: builder.query<InventoryLowStockData, ReportQueryParams | void>({
       query: (params) => ({
         url: '/reports/inventory/low-stock',
         params: params || {},
       }),
-      transformResponse: (res: any) => res.data,
+      transformResponse: (res: { data: InventoryLowStockData }) => res.data,
+      keepUnusedDataFor: 120,
       providesTags: ['Reports'],
     }),
 
-    getInventoryValuation: builder.query<any, void>({
-      query: () => '/reports/inventory/valuation',
-      transformResponse: (res: any) => res.data,
+    getInventoryValuation: builder.query<InventoryValuationData, ReportQueryParams | void>({
+      query: (params) => ({
+        url: '/reports/inventory/valuation',
+        params: params || {},
+      }),
+      transformResponse: (res: { data: InventoryValuationData }) => res.data,
+      keepUnusedDataFor: 120,
       providesTags: ['Reports'],
     }),
 
-    getInventoryMovements: builder.query<any, ReportQueryParams | void>({
+    getInventoryMovements: builder.query<InventoryMovementsReportData, ReportQueryParams | void>({
       query: (params) => ({
         url: '/reports/inventory/movements',
         params: params || {},
       }),
-      transformResponse: (res: any) => res.data,
+      transformResponse: (res: { data: InventoryMovementsReportData }) => res.data,
+      keepUnusedDataFor: 120,
       providesTags: ['Reports'],
     }),
 

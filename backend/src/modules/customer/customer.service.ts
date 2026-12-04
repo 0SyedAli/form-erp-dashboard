@@ -414,18 +414,27 @@ export class CustomerService {
         outstandingBalance: branchOutstanding,
         creditLimit: customer.creditLimit,
       },
-      invoices: invoices.map((inv: any) => ({
-        id: inv._id.toString(),
-        invoiceNumber: inv.invoiceNumber,
-        invoiceDate: inv.invoiceDate || inv.createdAt,
-        dueDate: inv.dueDate,
-        saleType: inv.saleType,
-        totalAmount: inv.totalAmount,
-        paidAmount: inv.paidAmount,
-        balanceDue: inv.balanceDue,
-        branchId: inv.branchId?._id?.toString() || inv.branchId?.toString(),
-        branchName: inv.branchId?.name || inv.branchId?.code || 'Branch',
-      })),
+      invoices: invoices.map((inv: any) => {
+        const paidAmount = Number(inv.paidAmount ?? 0);
+        const balanceDue = Number(inv.balanceDue ?? 0);
+        const netTotal = Number(
+          inv.total ?? inv.netAmount ?? inv.totalAmount ?? inv.grandTotal ?? (paidAmount + balanceDue)
+        );
+        return {
+          id: inv._id.toString(),
+          invoiceNumber: inv.invoiceNumber,
+          invoiceDate: inv.invoiceDate || inv.createdAt,
+          dueDate: inv.dueDate,
+          saleType: inv.saleType,
+          total: netTotal,
+          totalAmount: netTotal,
+          netAmount: netTotal,
+          paidAmount,
+          balanceDue,
+          branchId: inv.branchId?._id?.toString() || inv.branchId?.toString(),
+          branchName: inv.branchId?.name || inv.branchId?.code || 'Branch',
+        };
+      }),
       totalOutstanding: branchOutstanding,
     };
   }

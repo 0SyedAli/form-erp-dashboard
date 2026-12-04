@@ -196,6 +196,75 @@ export interface InventorySummaryData {
   estimatedStockValuePKR?: number;
 }
 
+export interface InventoryDashboardData {
+  scope: 'BRANCH' | 'ALL_BRANCHES';
+  distributionGranularity: 'LOCATION' | 'BRANCH';
+  branchInfo: { id: string; name: string; code?: string } | null;
+  totalStockUnits: number;
+  reservedUnits: number;
+  availableUnits: number;
+  salableUnits: number;
+  damagedStockUnits: number;
+  totalLocations: number;
+  lowStockSKUs: number;
+  outOfStockSKUs: number;
+  pendingTransfers: number;
+  inTransitTransfers: number;
+  inTransitUnits: number;
+  stockReceivedThisMonth: number;
+  stockReceivedEntriesThisMonth: number;
+  estimatedRetailValue: number;
+  valuation: {
+    isValuationAvailable: boolean;
+    totalValue: number;
+    hasUnvaluedItems: boolean;
+    unvaluedUnitsCount: number;
+  } | null;
+  branchDistribution: Array<{
+    id: string;
+    branchCode: string;
+    branchName: string;
+    totalUnits: number;
+    availableUnits: number;
+  }>;
+  brandDistribution: Array<{
+    brandName: string;
+    totalUnits: number;
+    percentage: number;
+  }>;
+  lowStockItems: Array<{
+    id: string;
+    sku: string;
+    productName: string;
+    brandName: string;
+    sizeLabel: string;
+    thicknessLabel: string;
+    branchName: string;
+    locationName: string;
+    onHand: number;
+    available: number;
+    reorderLevel: number;
+    deficit: number;
+    status: 'OUT_OF_STOCK' | 'LOW_STOCK';
+  }>;
+  recentMovements: Array<{
+    id: string;
+    movementNumber: string;
+    sku: string;
+    movementType: string;
+    quantityDifference: number;
+    previousBalance: number;
+    newBalance: number;
+    referenceType: string;
+    referenceId: string;
+    reason: string;
+    performedBy: string;
+    branchName: string;
+    locationName: string;
+    timestamp: string;
+  }>;
+}
+
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5001/api/v1';
 
@@ -614,6 +683,23 @@ export const inventoryApi = createApi({
       transformResponse: (response: ApiResponse<InventorySummaryData>) => response.data,
       providesTags: [{ type: 'InventorySummary', id: 'CURRENT' }],
     }),
+
+    // 14. Consolidated Inventory Dashboard
+    getInventoryDashboard: builder.query<InventoryDashboardData, { branchId?: string } | void>({
+      query: (params) => ({
+        url: '/inventory/dashboard',
+        params: params?.branchId ? { branchId: params.branchId } : {},
+      }),
+      transformResponse: (response: ApiResponse<InventoryDashboardData>) => response.data,
+      keepUnusedDataFor: 120,
+      providesTags: [
+        { type: 'InventorySummary', id: 'CURRENT' },
+        { type: 'StockBalance', id: 'LIST' },
+        { type: 'StockMovement', id: 'LIST' },
+        { type: 'StockTransfer', id: 'LIST' },
+        { type: 'StockLocation', id: 'LIST' },
+      ],
+    }),
   }),
 });
 
@@ -636,5 +722,6 @@ export const {
   useGetStockMovementsQuery,
   useGetStockAlertsQuery,
   useGetInventorySummaryQuery,
+  useGetInventoryDashboardQuery,
 } = inventoryApi;
 
